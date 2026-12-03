@@ -10,6 +10,8 @@
 /// - `type(message, line, column)`: a field does not convert to the type of the class field it is
 ///   read into.
 /// - `io(message, line, column)`: reading the source or writing the destination failed.
+/// - `limit(message, line, column)`: the input exceeded a configured safety limit (`max_row_size`,
+///   `max_fields`, or `max_rows`).
 ///
 /// `line` and `column` say where, counting from one; the column counts characters, not bytes.
 /// Both are 0 when the error has no place in the text, such as a failed write.
@@ -19,6 +21,7 @@
     header(String, uint, uint)
     type(String, uint, uint)
     io(String, uint, uint)
+    limit(String, uint, uint)
 
     + get message: String {
         return match this : String {
@@ -27,6 +30,7 @@
             .header(msg, _, _) => msg
             .type(msg, _, _) => msg
             .io(msg, _, _) => msg
+            .limit(msg, _, _) => msg
         }
     }
 
@@ -37,6 +41,7 @@
             .header(_, line, _) => line
             .type(_, line, _) => line
             .io(_, line, _) => line
+            .limit(_, line, _) => line
         }
     }
 
@@ -47,6 +52,7 @@
             .header(_, _, col) => col
             .type(_, _, col) => col
             .io(_, _, col) => col
+            .limit(_, _, col) => col
         }
     }
 

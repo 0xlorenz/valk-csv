@@ -15,6 +15,7 @@ fn error_code(e: csv.Error) String {
         .header(_, _, _) => "header"
         .type(_, _, _) => "type"
         .io(_, _, _) => "io"
+        .limit(_, _, _) => "limit"
     }
 }
 

@@ -2,13 +2,14 @@ use valk.io
 use valk.fs
 use valk.mem
 
-/// Reads CSV one row at a time, from text in memory, a file or any `io.Reader`.
+/// Reads CSV one row at a time, from text in memory, a byte slice, a file, or any `io.Reader`.
 ///
 /// Fields are views of the input: a row costs one array, and only a quoted field with a doubled
-/// quote inside is copied. `next_row` and `field` go further and make only the fields you ask
-/// for. A source is read in chunks; a chunk stays in memory while a field of it is in use, so a
-/// file of any size can be read. A row may run over chunk boundaries and over as many lines as
-/// it likes.
+/// quote or escape inside is copied. `next_row` with `field`, `field_bytes`, `field_into`, and
+/// `field_as` go further and avoid allocating arrays or strings for unused or numeric fields.
+/// A source is read in chunks; a chunk stays in memory while a field of it is in use, so a file
+/// of any size can be read. A row may run over chunk boundaries and over as many lines as it
+/// likes, within the configured `max_row_size`, `max_fields`, and `max_rows` limits.
 ///
 /// ```valk
 /// let reader = csv.Reader.open("users.csv", csv.Options { header: true }) ! panic("%{E.message}")
@@ -30,6 +31,8 @@ use valk.mem
     options: Options
     // Whether the first row is the header; `parse`, `parse_maps` and `decode_to` set it
     use_header: bool
+    // Set when `set_header` supplied column names manually for a headerless input
+    has_manual_header: bool (false)
     started: bool (false)
     // Where the field being read starts in `data`, kept when a new chunk is read
     field_start: uint (0)
@@ -47,8 +50,9 @@ use valk.mem
     spans: Array[FieldSpan] (.{})
     // Fields that had to be built while reading, which FIELD_BUILT spans point at
     built: Array[String] (.{})
-    // Rows read so far, the header included, how many fields the first one had and the last
+    // Rows read so far (header included), data rows read (for max_rows), and column widths
     rows_read: uint (0)
+    data_rows_read: uint (0)
     width: uint (0)
     last_width: uint (8)
     header_row: Array[String] (.{})
@@ -64,11 +68,13 @@ use valk.mem
     + static fn new(source: io.Reader, options: ?Options (null), chunk_size: uint (65536)) Reader {
         let opts = options ?? Options {}
         check_options(opts)
+        let size = chunk_size < 4 ? 4 : chunk_size
+        if size > 64 * 1024 * 1024 : size = 64 * 1024 * 1024
         return Reader {
             source: source
             file: null
             data: ""
-            chunk_size: chunk_size < 4 ? 4 : chunk_size
+            chunk_size: size
             options: opts
             use_header: opts.header
         }
@@ -89,14 +95,38 @@ use valk.mem
         }
     }
 
+    /// Creates a reader over a byte slice.
+    ///
+    /// Takes a single immutable snapshot of `data` so returned field views stay safe even if the
+    /// caller later mutates or reuses the source buffer.
+    + static fn from_bytes(data: local &[u8], options: ?Options (null)) Reader {
+        return Reader.from_string(data.to_string(), options)
+    }
+
     /// Opens a file and reads it `chunk_size` bytes at a time.
     ///
-    /// The file closes when it has been read to the end; `close` closes it sooner.
+    /// The file closes automatically when it has been read to the end; `close` closes it sooner.
     + static fn open(path: String, options: ?Options (null), chunk_size: uint (65536)) Reader !Error {
-        let stream = fs.stream(path) ! throw .io("Cannot open '" + path + "'", 0, 0)
+        let stream = fs.stream(path) ! throw .io("Cannot open '" + path + "': " + E, 0, 0)
         let reader = Reader.new(stream, options, chunk_size)
         reader.file = stream
         return reader
+    }
+
+    /// Supplies column names manually for a headerless CSV input.
+    ///
+    /// After calling `set_header`, column-based APIs (`next_map`, `next_map_into`, `next_to`,
+    /// `decoder`, `column`, `has_column`, `field_by_name`) use `names` without consuming the
+    /// first row of the input as a header.
+    + fn set_header(names: Array[String]) {
+        this.header_row = names.copy()
+        this.columns.clear()
+        each this.header_row as name, index {
+            if !this.columns.has(name) : this.columns.set(name, index)
+        }
+        this.header_line = 0
+        this.use_header = true
+        this.has_manual_header = true
     }
 
     /// Returns the next row, or `null` after the last one.
@@ -125,8 +155,9 @@ use valk.mem
 
     /// Reads the next row without making its fields, and returns whether there was one.
     ///
-    /// `field` and `field_count` read the row until the next read. This is the cheapest way
-    /// through a file when you do not need every field. Otherwise it behaves like `next`.
+    /// `field`, `field_bytes`, `field_into`, `field_as`, and `field_count` read the row until the
+    /// next read. This is the cheapest way through a file when you do not need every field.
+    /// Otherwise it behaves like `next`.
     ///
     /// ```valk
     /// while reader.next_row() ! panic("%{E.message} at line %{E.line}") {
@@ -135,9 +166,10 @@ use valk.mem
     /// ```
     + fn next_row() bool !Error {
         if !this.started : this.start() !>
-        let read = this.read_row() !>
+        let read = this.read_row(false) !>
         if !read : return false
         this.check_width() !>
+        this.data_rows_read++
         return true
     }
 
@@ -154,28 +186,119 @@ use valk.mem
         return this.make_field(index)
     }
 
+    /// Returns field `index` of the last row as a byte slice without allocating a `String`, or
+    /// `null` when it has no such field.
+    ///
+    /// For fields that contain escaped quotes or escape sequences, the returned slice points into
+    /// an internal reusable buffer and stays valid until the next read or escaped field access.
+    + fn field_bytes(index: uint) ?&[u8] {
+        if index >= this.field_count : return null
+        return this.make_field_bytes(index)
+    }
+
+    /// Writes field `index` of the last row into `out`, which is cleared first, and returns
+    /// whether the field existed.
+    ///
+    /// Reusing a `ByteBuffer` avoids per-field allocations even for escaped quoted fields.
+    + fn field_into(index: uint, out: ByteBuffer) bool {
+        out.clear()
+        if index >= this.field_count : return false
+        let span = this.spans[index]
+        let kind = span.kind
+        let length = span.length
+        let start = this.row_start + span.offset
+        if kind == FIELD_PLAIN {
+            out.write(this.data.view(start, length))
+        } else if kind == FIELD_QUOTED {
+            out.write(this.data.view(start + 1, length))
+        } else if kind == FIELD_BUILT {
+            out.write(this.built[length])
+        } else if kind == FIELD_ESCAPED {
+            this.unescape(start + 1, start + 1 + length, out)
+        } else {
+            this.unescape_unquoted(start, start + length, out)
+        }
+        return true
+    }
+
+    /// Parses field `index` of the last row directly into `T` (`String`, any integer type,
+    /// `f32`/`f64`, `bool`, any `enum`, or a nullable one of those).
+    ///
+    /// Numeric, boolean, and enum fields are parsed directly from the field bytes without
+    /// allocating a `String`. Throws `fields` when `index` is out of range, or `type` when the
+    /// text does not convert to `T`.
+    + fn field_as[T](index: uint) T !Error {
+        if index >= this.field_count {
+            throw .fields("Field index " + index + " is out of range for a row with " + this.field_count + " fields", this.line, 1)
+        }
+        return parse_field_bytes[T](this, index, null) !>
+    }
+
+    /// Returns the field for column `name` of the last row, or `null` when the row is shorter
+    /// than that column.
+    ///
+    /// Throws `header` when there is no header or no column with that name.
+    + fn field_by_name(name: String) ?String !Error {
+        let index = this.column(name) !>
+        return this.field(index)
+    }
+
+    /// Returns the bytes of the field for column `name` of the last row, or `null` when the row
+    /// is shorter than that column.
+    ///
+    /// Throws `header` when there is no header or no column with that name.
+    + fn field_bytes_by_name(name: String) ?&[u8] !Error {
+        let index = this.column(name) !>
+        return this.field_bytes(index)
+    }
+
+    /// Parses the field for column `name` of the last row directly into `T`.
+    ///
+    /// Throws `header` when there is no header or no column with that name, `fields` when the row
+    /// is shorter than that column, or `type` when the text does not convert to `T`.
+    + fn field_as_by_name[T](name: String) T !Error {
+        let index = this.column(name) !>
+        if index >= this.field_count {
+            throw .fields("Row has " + this.field_count + " fields, missing column '" + name + "'", this.line, 1)
+        }
+        return parse_field_bytes[T](this, index, name) !>
+    }
+
     /// Returns the next row as a map from column name to field, or `null` after the last one.
     ///
-    /// Needs the `header` option. A row that is shorter than the header leaves its missing
-    /// columns out of the map, and fields past the end of the header are dropped; strict mode
-    /// turns both into an error.
+    /// Needs the `header` option (or `set_header`). A row that is shorter than the header leaves
+    /// its missing columns out of the map, and fields past the end of the header are dropped;
+    /// strict mode turns both into an error.
     + fn next_map() ?Map[String] !Error {
-        this.need_header() !>
-        let row = this.next() !>
-        if !isset(row) : return null
         let map = Map[String]{}
-        each this.header_row as name, index {
-            if index >= row.length : break
-            if !map.has(name) : map.set(name, row.get(index) !? "")
-        }
+        let read = this.next_map_into(map) !>
+        if !read : return null
         return map
+    }
+
+    /// Reads the next row into `map`, which is cleared first, and returns whether there was one.
+    ///
+    /// Mirrors `next_into`: reusing the same map across rows avoids allocating a new map or
+    /// intermediate row array per row. Needs the `header` option (or `set_header`).
+    + fn next_map_into(map: Map[String]) bool !Error {
+        map.clear()
+        this.need_header() !>
+        let read = this.next_row() !>
+        if !read : return false
+        let count = this.field_count
+        each this.header_row as name, index {
+            if index >= count : break
+            if !map.has(name) : map.set(name, this.make_field(index))
+        }
+        return true
     }
 
     /// Returns the next row as an object of your own class or struct, or `null` after the last
     /// one.
     ///
-    /// Needs the `header` option: every field of `T` is read from the column with its name, the
-    /// way `decode_to` does it.
+    /// Needs the `header` option (or `set_header`): every field of `T` is read lazily from its
+    /// column without allocating an intermediate row array. For tight loops over many rows,
+    /// `decoder[T]()` resolves column indices once up front for zero map lookups per row.
     ///
     /// ```valk
     /// while true {
@@ -185,18 +308,43 @@ use valk.mem
     /// ```
     + fn next_to[T]() ?T !Error {
         this.need_header() !>
-        let row = this.next() !>
-        if !isset(row) : return null
-        return decode_row[T](this, row) !>
+        if this.header_row.length > 0 : validate_header_for[T](this) !>
+        let read = this.next_row() !>
+        if !read : return null
+        return decode_current_row[T](this) !>
     }
 
-    /// Returns the header row: empty without the `header` option, or when the input is empty.
+    /// Creates a reusable `RowDecoder[T]` that resolves every column index once against the
+    /// reader's header, avoiding hash-map lookups and row-array allocations on every row.
+    ///
+    /// Needs the `header` option (or `set_header`). Validates that all required fields of `T`
+    /// exist in the header when a header is present.
+    + fn decoder[T]() RowDecoder[T] !Error {
+        this.need_header() !>
+        return RowDecoder[T].for_header(this) !>
+    }
+
+    /// Creates a reusable positional `RowDecoder[T]` for headerless CSVs, mapping non-skipped
+    /// fields of `T` to columns `0, 1, 2, ...` in declaration order.
+    + fn decoder_positional[T]() RowDecoder[T] {
+        return RowDecoder[T].positional(this)
+    }
+
+    /// Returns the header row: empty without the `header` option (or `set_header`), or when the
+    /// input is empty.
     + fn header() Array[String] !Error {
         if !this.started : this.start() !>
         return this.header_row
     }
 
-    /// Returns the index of the column with this name in the header, for `row[index]`.
+    /// Returns whether the header contains a column named `name`.
+    + fn has_column(name: String) bool !Error {
+        if !this.started : this.start() !>
+        return this.columns.has(name)
+    }
+
+    /// Returns the index of the column with this name in the header, for `row[index]` or
+    /// `field(index)`.
     ///
     /// Throws `header` when there is no such column, or no header.
     + fn column(name: String) uint !Error {
@@ -208,10 +356,10 @@ use valk.mem
     ///
     /// A reader over another source leaves closing it to its owner.
     + fn close() {
-        let file = this.file
-        if isset(file) : file.close() _
+        this.close_owned_file()
         this.exhausted = true
         this.at = this.end
+        this.reset_row_state()
     }
 
     /// Returns the line and column where field `index` of the last row starts, counting from
@@ -225,18 +373,39 @@ use valk.mem
     // Rows and fields
     //
 
-    // The byte order mark, and the header when there is one
+    fn close_owned_file() {
+        let file = this.file
+        if isset(file) {
+            this.file = null
+            file.close() _
+        }
+    }
+
+    fn reset_row_state() $inline {
+        this.in_row = false
+        this.in_field = false
+    }
+
+    // The byte order mark, skipped preamble rows, and the header when there is one
     fn start() !Error {
         this.started = true
         this.skip_bom() !>
-        if !this.use_header : return
-        let read = this.read_row() !>
+        let skipped: uint = 0
+        while skipped < this.options.skip_rows {
+            let more = this.fill() !>
+            if !more : break
+            this.skip_line() !>
+            skipped++
+        }
+        if !this.use_header || this.has_manual_header : return
+        let read = this.read_row(true) !>
         if !read : return
         this.check_width() !>
         let row = Array[String]{}
         this.copy_fields(row)
         this.header_row = row
         this.header_line = this.line
+        this.columns.clear()
         each row as name, index {
             if !this.columns.has(name) : this.columns.set(name, index)
         }
@@ -267,6 +436,15 @@ use valk.mem
         throw .fields("This row has " + count + " fields, where the first row has " + this.width, line, column)
     }
 
+    fn check_row_size(size: uint) !Error $inline {
+        let limit = this.options.max_row_size
+        if limit > 0 && size > limit {
+            let line = this.line
+            this.reset_row_state()
+            throw .limit("Row exceeds maximum size of " + limit + " bytes", line, 1)
+        }
+    }
+
     fn copy_fields(row: Array[String]) {
         each 0 .. this.field_count as i : row.append(this.make_field(i))
     }
@@ -285,12 +463,32 @@ use valk.mem
         if kind == FIELD_BUILT : return this.built[length]
         let field = this.field_buffer
         field.clear()
-        this.unescape(start + 1, start + 1 + length, field)
+        if kind == FIELD_ESCAPED : this.unescape(start + 1, start + 1 + length, field)
+        else : this.unescape_unquoted(start, start + length, field)
         return field.to_string()
     }
 
+    fn make_field_bytes(index: uint) &[u8] $inline {
+        let span = this.spans[index]
+        let kind = span.kind
+        let length = span.length
+        let start = this.row_start + span.offset
+        if kind == FIELD_PLAIN : return this.data.view(start, length)
+        return this.make_special_field_bytes(start, length, kind)
+    }
+
+    fn make_special_field_bytes(start: uint, length: uint, kind: u8) &[u8] {
+        if kind == FIELD_QUOTED : return this.data.view(start + 1, length)
+        if kind == FIELD_BUILT : return this.built[length].view()
+        let field = this.field_buffer
+        field.clear()
+        if kind == FIELD_ESCAPED : this.unescape(start + 1, start + 1 + length, field)
+        else : this.unescape_unquoted(start, start + length, field)
+        return field.view()
+    }
+
     // The next row, false at the end of the input
-    fn read_row() bool !Error {
+    fn read_row(is_header: bool) bool !Error {
         let options = this.options
         while true {
             let more = this.fill() !>
@@ -307,13 +505,19 @@ use valk.mem
             }
             break
         }
+        if !is_header && options.max_rows > 0 && this.data_rows_read >= options.max_rows {
+            throw .limit("Input exceeds maximum of " + options.max_rows + " rows", this.pos_line, 1)
+        }
         this.line = this.pos_line
         this.row_start = this.at
         this.in_row = true
         this.spans.clear()
         if this.built.length > 0 : this.built.clear()
         while true {
-            let another = this.read_field() !>
+            let another = this.read_field() ! {
+                this.reset_row_state()
+                throw E
+            }
             if !another : break
         }
         this.in_row = false
@@ -322,7 +526,13 @@ use valk.mem
         return true
     }
 
-    fn add_span(length: uint, kind: u8) $inline {
+    fn add_span(length: uint, kind: u8) !Error $inline {
+        let max_fields = this.options.max_fields
+        if max_fields > 0 && this.spans.length >= max_fields {
+            let line, column = this.position_at(this.field_start - this.row_start)
+            this.reset_row_state()
+            throw .limit("Row exceeds maximum of " + max_fields + " fields", line, column)
+        }
         this.spans.append(FieldSpan { offset: this.field_start - this.row_start, length: length, kind: kind })
     }
 
@@ -335,56 +545,99 @@ use valk.mem
         this.in_field = true
 
         let more = this.fill() !>
-        if more && this.data[this.at] == options.quote {
+        if more && options.quoting && this.data[this.at] == options.quote {
             this.read_quoted() !>
         } else {
-            let stop = this.scan_unquoted() !>
+            let stop, saw_escape = this.scan_unquoted() !>
             let start = this.field_start
             let length = stop - start
             if options.trim {
-                while length > 0 && is_blank(this.data[start + length - 1], options.delimiter) : length--
+                if !saw_escape {
+                    while length > 0 && is_blank(this.data[start + length - 1], options.delimiter) : length--
+                } else {
+                    let esc = options.escape
+                    while length > 0 && is_blank(this.data[start + length - 1], options.delimiter) {
+                        // A blank preceded by an odd number of escape bytes is escaped and stays
+                        let back: uint = 0
+                        while back + 1 < length && this.data[start + length - 2 - back] == esc : back++
+                        if (back & 1) == 1 : break
+                        length--
+                    }
+                }
             }
-            this.add_span(length, FIELD_PLAIN)
+            this.add_span(length, saw_escape ? FIELD_UNQUOTED_ESCAPED : FIELD_PLAIN) !>
         }
         this.in_field = false
+        this.check_row_size(this.at - this.row_start) !>
 
         more = this.fill() !>
         if !more : return false
         if this.data[this.at] == options.delimiter {
             this.at++
+            this.check_row_size(this.at - this.row_start) !>
             return true
         }
         this.take_line_end() !>
         return false
     }
 
-    // Moves `at` to the delimiter, the end of the line or the end of the input and returns it;
-    // the field starts at `field_start`, which a new chunk keeps
-    fn scan_unquoted() uint !Error {
-        let delimiter = this.options.delimiter
-        let quote = this.options.quote
-        let strict = this.options.strict
+    // Moves `at` to the delimiter, the end of the line or the end of the input and returns it
+    // together with whether an escape byte was seen; the field starts at `field_start`, which a
+    // new chunk keeps.
+    fn scan_unquoted() (uint, bool) !Error {
+        let options = this.options
+        let delimiter = options.delimiter
+        let quote = options.quote
+        let check_quote = options.strict && options.quoting
+        let escape = options.escape
+        let saw_escape = false
         while true {
             let more = this.fill() !>
-            if !more : return this.at
+            if !more : return (this.at, saw_escape)
             let data = this.data
             let end = this.end
-            let i = scan_bytes(data, this.at, end, delimiter, '\n', '\r', quote, strict)
+            let i: uint = 0
+            if escape == 0 {
+                if check_quote : i = scan_bytes_4(data, this.at, end, delimiter, '\n', '\r', quote)
+                else : i = scan_bytes_3(data, this.at, end, delimiter, '\n', '\r')
+            } else {
+                if check_quote && escape != quote : i = scan_bytes_5(data, this.at, end, delimiter, '\n', '\r', escape, quote)
+                else : i = scan_bytes_4(data, this.at, end, delimiter, '\n', '\r', escape)
+            }
             this.at = i
+            this.check_row_size(this.at - this.row_start) !>
             if i == end : continue
-            if strict && data[i] == quote {
+            let ch = data[i]
+            if escape != 0 && ch == escape {
+                saw_escape = true
+                this.at = i + 1
+                let has_next = this.fill() !>
+                if !has_next {
+                    this.check_row_size(this.at - this.row_start) !>
+                    return (this.at, saw_escape)
+                }
+                let next_ch = this.data[this.at]
+                if next_ch == '\n' || next_ch == '\r' : this.pos_line++
+                this.at++
+                this.check_row_size(this.at - this.row_start) !>
+                continue
+            }
+            if check_quote && ch == quote {
                 let line, column = this.position_at(this.row_offset(i))
                 throw .syntax("A quote inside an unquoted field: quote the whole field, and write the quote twice", line, column)
             }
-            return i
+            return (i, saw_escape)
         }
     }
 
-    // A quoted field at `at`: everything up to the closing quote, where two quotes stand for one.
-    // Unescaping copies, when the field is asked for; any other field is a view
+    // A quoted field at `at`: everything up to the closing quote, where two quotes (or `escape`
+    // followed by a byte) stand for one. Unescaping copies when the field is asked for; any other
+    // field is a view.
     fn read_quoted() !Error {
-        let quote = this.options.quote
         let options = this.options
+        let quote = options.quote
+        let escape = options.escape
+        let has_escape = escape != 0 && escape != quote
         this.at++
         let escaped = false
         while true {
@@ -396,10 +649,13 @@ use valk.mem
             let data = this.data
             let end = this.end
             let from = this.at
-            let i = scan_bytes(data, from, end, quote, '\n', '\r', 0, false)
+            let i = has_escape
+                ? scan_bytes_4(data, from, end, quote, '\n', '\r', escape)
+                : scan_bytes_3(data, from, end, quote, '\n', '\r')
             if i == end {
                 if end > from : this.after_cr = false
                 this.at = end
+                this.check_row_size(this.at - this.row_start) !>
                 continue
             }
             let ch = data[i]
@@ -408,6 +664,7 @@ use valk.mem
                 if !(i == from && this.after_cr) : this.pos_line++
                 this.after_cr = false
                 this.at = i + 1
+                this.check_row_size(this.at - this.row_start) !>
                 continue
             }
             if ch == '\r' {
@@ -419,6 +676,29 @@ use valk.mem
                 } else {
                     this.after_cr = true
                 }
+                this.check_row_size(this.at - this.row_start) !>
+                continue
+            }
+            if has_escape && ch == escape {
+                escaped = true
+                this.at = i + 1
+                more = this.fill() !>
+                if !more {
+                    let line, column = this.position_at(this.field_start - this.row_start)
+                    throw .syntax("A quoted field is not closed", line, column)
+                }
+                let next_ch = this.data[this.at]
+                if next_ch == '\n' {
+                    if !this.after_cr : this.pos_line++
+                    this.after_cr = false
+                } else if next_ch == '\r' {
+                    this.pos_line++
+                    this.after_cr = true
+                } else {
+                    this.after_cr = false
+                }
+                this.at++
+                this.check_row_size(this.at - this.row_start) !>
                 continue
             }
             // The closing quote, or the first of two
@@ -428,6 +708,7 @@ use valk.mem
             if more && this.data[this.at] == quote {
                 escaped = true
                 this.at++
+                this.check_row_size(this.at - this.row_start) !>
                 continue
             }
             break
@@ -435,56 +716,115 @@ use valk.mem
         // The content as a length: a new chunk read by after_quote moves the offsets
         let content_length = (this.at - 1) - (this.field_start + 1)
         // Text after the closing quote belongs to the field, unless strict mode forbids it
-        let trailing = this.after_quote() !>
+        let trailing, trailing_escaped = this.after_quote() !>
         let content_start = this.field_start + 1
         if trailing == 0 {
-            this.add_span(content_length, escaped ? FIELD_ESCAPED : FIELD_QUOTED)
+            this.add_span(content_length, escaped ? FIELD_ESCAPED : FIELD_QUOTED) !>
             return
+        }
+        let tail_start = this.at - trailing
+        if options.trim {
+            if !trailing_escaped {
+                while trailing > 0 && is_blank(this.data[tail_start + trailing - 1], options.delimiter) : trailing--
+            } else {
+                let esc = options.escape
+                while trailing > 0 && is_blank(this.data[tail_start + trailing - 1], options.delimiter) {
+                    let back: uint = 0
+                    while back + 1 < trailing && this.data[tail_start + trailing - 2 - back] == esc : back++
+                    if (back & 1) == 1 : break
+                    trailing--
+                }
+            }
+            // All trailing bytes were spaces/tabs: avoid copying into FIELD_BUILT
+            if trailing == 0 {
+                this.add_span(content_length, escaped ? FIELD_ESCAPED : FIELD_QUOTED) !>
+                return
+            }
         }
         let field = this.field_buffer
         field.clear()
         if escaped : this.unescape(content_start, content_start + content_length, field)
         else : field.write(this.data.view(content_start, content_length))
-        let quoted = field.length
-        field.write(this.data.view(this.at - trailing, trailing))
-        if options.trim : trim_end(field, quoted, options.delimiter)
-        this.add_span(this.built.length, FIELD_BUILT)
+        if trailing_escaped : this.unescape_unquoted(tail_start, tail_start + trailing, field)
+        else : field.write(this.data.view(tail_start, trailing))
+        this.add_span(this.built.length, FIELD_BUILT) !>
         this.built.append(field.to_string())
     }
 
-    // Writes the quoted content between `start` and `end` with every doubled quote as one
+    // Writes the quoted content between `start` and `end` with doubled quotes and escapes decoded
     fn unescape(start: uint, end: uint, field: ByteBuffer) {
         let quote = this.options.quote
+        let escape = this.options.escape
+        let data = this.data
+        let from = start
+        if escape == 0 || escape == quote {
+            while from < end {
+                let i = scan_bytes_1(data, from, end, quote)
+                if i == end : break
+                // Up to and including the first quote of the pair, then past the second
+                field.write(data.view(from, i + 1 - from))
+                from = i + 2
+            }
+            if from < end : field.write(data.view(from, end - from))
+            return
+        }
+        while from < end {
+            let i = scan_bytes_2(data, from, end, quote, escape)
+            if i == end : break
+            if data[i] == escape {
+                field.write(data.view(from, i - from))
+                if i + 1 < end {
+                    field.write_byte(data[i + 1])
+                    from = i + 2
+                } else {
+                    from = i + 1
+                }
+            } else {
+                field.write(data.view(from, i + 1 - from))
+                from = i + 2
+            }
+        }
+        if from < end : field.write(data.view(from, end - from))
+    }
+
+    // Writes unquoted content between `start` and `end` with `escape` sequences decoded
+    fn unescape_unquoted(start: uint, end: uint, field: ByteBuffer) {
+        let escape = this.options.escape
         let data = this.data
         let from = start
         while from < end {
-            let i = scan_bytes(data, from, end, quote, quote, quote, 0, false)
+            let i = scan_bytes_1(data, from, end, escape)
             if i == end : break
-            // Up to and including the first quote of the pair, then past the second
-            field.write(data.view(from, i + 1 - from))
-            from = i + 2
+            field.write(data.view(from, i - from))
+            if i + 1 < end {
+                field.write_byte(data[i + 1])
+                from = i + 2
+            } else {
+                field.write_byte(escape)
+                from = i + 1
+            }
         }
         if from < end : field.write(data.view(from, end - from))
     }
 
     // After a closing quote comes the delimiter or the end of the line. Strict mode allows
     // nothing else; otherwise the text is added to the field, as most readers do. Returns the
-    // number of bytes of such text, which end at `at`
-    fn after_quote() uint !Error {
+    // number of bytes of such text, which end at `at`, and whether escapes appeared in it.
+    fn after_quote() (uint, bool) !Error {
         let options = this.options
         if options.strict {
             if options.trim : this.skip_blanks() !>
             let more = this.fill() !>
-            if !more : return 0
+            if !more : return (0, false)
             let ch = this.data[this.at]
-            if ch == options.delimiter || ch == '\n' || ch == '\r' : return 0
+            if ch == options.delimiter || ch == '\n' || ch == '\r' : return (0, false)
             let line, column = this.position_at(this.row_offset(this.at))
             throw .syntax("Expected the delimiter or the end of the line after the closing quote", line, column)
         }
         // Measured from the field start, which a new chunk keeps in front
         let before = this.at - this.field_start
-        let stop = this.scan_unquoted() !>
-        return (stop - this.field_start) - before
+        let stop, saw_escape = this.scan_unquoted() !>
+        return ((stop - this.field_start) - before, saw_escape)
     }
 
     fn skip_blanks() !Error {
@@ -494,22 +834,18 @@ use valk.mem
             if !more : return
             if !is_blank(this.data[this.at], delimiter) : return
             this.at++
+            this.check_row_size(this.at - this.row_start) !>
         }
     }
 
-    // A comment line, with its line end
+    // A comment or skipped preamble line, with its line end
     fn skip_line() !Error {
         while true {
             let more = this.fill() !>
             if !more : return
             let data = this.data
             let end = this.end
-            let i = this.at
-            while i < end {
-                let ch = data[i]
-                if ch == '\n' || ch == '\r' : break
-                i++
-            }
+            let i = scan_bytes_2(data, this.at, end, '\n', '\r')
             this.at = i
             if i < end {
                 this.take_line_end() !>
@@ -577,7 +913,7 @@ use valk.mem
 
     // Reads from the source into the chunk, into a new one when it is full; returns the bytes
     // that came in, 0 at the end of the input. A new chunk keeps the row being read (or the
-    // unread bytes) in front, and grows with it so a long row is not copied again and again
+    // unread bytes) in front, and grows with it so a long row is not copied again and again.
     fn read_more() uint !Error {
         @unsafe
         let source = this.source
@@ -585,7 +921,22 @@ use valk.mem
         if this.end == this.data.length {
             let keep_from = this.in_row ? this.row_start : this.at
             let kept = this.end - keep_from
-            let chunk = String.alloc(kept + (kept > this.chunk_size ? kept : this.chunk_size))
+            let max_row = this.options.max_row_size
+            if this.in_row && max_row > 0 {
+                let hard_max = max_row.checked_add(2) !? max_row
+                if kept > hard_max {
+                    let line = this.line
+                    this.reset_row_state()
+                    throw .limit("Row exceeds maximum size of " + max_row + " bytes", line, 1)
+                }
+            }
+            let grow = kept > this.chunk_size ? kept : this.chunk_size
+            let new_cap = kept.checked_add(grow) ! {
+                let line = this.in_row ? this.line : this.pos_line
+                this.reset_row_state()
+                throw .limit("Row buffer size overflow", line, 1)
+            }
+            let chunk = String.alloc(new_cap)
             if kept > 0 : mem.copy_bytes(this.data.data.@offset(keep_from), chunk.data, kept)
             this.row_start = 0
             this.at -= keep_from
@@ -599,6 +950,7 @@ use valk.mem
             // A source that was closed has nothing more to give, as for `io.read_all`
             if E is .closed {
                 this.exhausted = true
+                this.close_owned_file()
                 return 0
             }
             let line = this.pos_line
@@ -608,10 +960,12 @@ use valk.mem
                 line = field_line
                 column = field_column
             }
-            throw .io("Reading the CSV failed", line, column)
+            this.reset_row_state()
+            throw .io("Reading the CSV failed: " + E, line, column)
         }
         if count == 0 {
             this.exhausted = true
+            this.close_owned_file()
             return 0
         }
         if count > room.length : count = room.length
@@ -619,29 +973,30 @@ use valk.mem
         return count
     }
 
-    // A UTF-8 byte order mark at the very start is not part of the text
+    // A UTF-8 byte order mark at the very start is not part of the text.
+    // Returns immediately as soon as the prefix cannot match 0xef 0xbb 0xbf so short
+    // streaming inputs (pipes, sockets) do not block waiting for a 3rd byte.
     fn skip_bom() !Error {
-        // The first bytes may come in one read at a time
+        let more = this.fill() !>
+        if !more : return
+        if this.data[this.at] != 0xef : return
+        while this.end - this.at < 2 {
+            let count = this.read_more() !>
+            if count == 0 : return
+        }
+        if this.data[this.at + 1] != 0xbb : return
         while this.end - this.at < 3 {
             let count = this.read_more() !>
-            if count == 0 : break
+            if count == 0 : return
         }
-        let data = this.data
-        let at = this.at
-        if this.end - at >= 3 && data[at] == 0xef && data[at + 1] == 0xbb && data[at + 2] == 0xbf : this.at += 3
+        if this.data[this.at + 2] == 0xbf : this.at += 3
     }
 }
 
-// Drops spaces and tabs from the end of `field`, but keeps its first `floor` bytes
-fn trim_end(field: ByteBuffer, floor: uint, delimiter: u8) {
-    let length = field.length
-    while length > floor && is_blank(field[length - 1], delimiter) : length--
-    if length < field.length : field.truncate(length)
-}
-
 // A field of the row being read: where it starts, counted from the start of the row, and how it
-// is held. PLAIN and QUOTED are ranges of the row, ESCAPED is such a range with doubled quotes,
-// and BUILT has an index in `built` for its length
+// is held. PLAIN and QUOTED are ranges of the row, ESCAPED is a quoted range with doubled quotes
+// or escapes, BUILT has an index in `built` for its length, and UNQUOTED_ESCAPED is an unquoted
+// range with escape sequences.
 struct FieldSpan {
     offset: uint
     length: uint
@@ -652,6 +1007,7 @@ value FIELD_PLAIN (0)
 value FIELD_QUOTED (1)
 value FIELD_ESCAPED (2)
 value FIELD_BUILT (3)
+value FIELD_UNQUOTED_ESCAPED (4)
 
 value SWAR_ONES (0x0101010101010101)
 value SWAR_HIGH (0x8080808080808080)
@@ -663,10 +1019,88 @@ fn swar_match(word: u64, pattern: u64) u64 $inline {
     return (x - SWAR_ONES) & ~x & SWAR_HIGH
 }
 
-// The offset of the first byte of `data` between `from` and `to` that is `a`, `b` or `c` (or
-// `d` when `four`), or `to` when there is none: eight bytes at a time, the last eight of a
-// longer range read once more so no byte goes through the loop alone
-fn scan_bytes(data: String, from: uint, to: uint, a: u8, b: u8, c: u8, d: u8, four: bool) uint $inline {
+fn scan_bytes_1(data: local &[u8], from: uint, to: uint, a: u8) uint $inline {
+    let base = data.data
+    let pa = a.to(u64) * SWAR_ONES
+    let i = from
+    while to - i >= 8 {
+        let hits = swar_match(@ptrv(base.@offset(i), u64), pa)
+        if hits != 0 : return i + hits.trailing_zeros() / 8
+        i += 8
+    }
+    if i == to : return to
+    if to - from >= 8 {
+        let hits = swar_match(@ptrv(base.@offset(to - 8), u64), pa)
+        let seen = 8 - (to - i)
+        hits = hits >> (seen * 8) << (seen * 8)
+        if hits != 0 : return to - 8 + hits.trailing_zeros() / 8
+        return to
+    }
+    while i < to {
+        if @ptrv(base, u8, i) == a : return i
+        i++
+    }
+    return to
+}
+
+fn scan_bytes_2(data: local &[u8], from: uint, to: uint, a: u8, b: u8) uint $inline {
+    let base = data.data
+    let pa = a.to(u64) * SWAR_ONES
+    let pb = b.to(u64) * SWAR_ONES
+    let i = from
+    while to - i >= 8 {
+        let word = @ptrv(base.@offset(i), u64)
+        let hits = swar_match(word, pa) | swar_match(word, pb)
+        if hits != 0 : return i + hits.trailing_zeros() / 8
+        i += 8
+    }
+    if i == to : return to
+    if to - from >= 8 {
+        let word = @ptrv(base.@offset(to - 8), u64)
+        let hits = swar_match(word, pa) | swar_match(word, pb)
+        let seen = 8 - (to - i)
+        hits = hits >> (seen * 8) << (seen * 8)
+        if hits != 0 : return to - 8 + hits.trailing_zeros() / 8
+        return to
+    }
+    while i < to {
+        let ch = @ptrv(base, u8, i)
+        if ch == a || ch == b : return i
+        i++
+    }
+    return to
+}
+
+fn scan_bytes_3(data: local &[u8], from: uint, to: uint, a: u8, b: u8, c: u8) uint $inline {
+    let base = data.data
+    let pa = a.to(u64) * SWAR_ONES
+    let pb = b.to(u64) * SWAR_ONES
+    let pc = c.to(u64) * SWAR_ONES
+    let i = from
+    while to - i >= 8 {
+        let word = @ptrv(base.@offset(i), u64)
+        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc)
+        if hits != 0 : return i + hits.trailing_zeros() / 8
+        i += 8
+    }
+    if i == to : return to
+    if to - from >= 8 {
+        let word = @ptrv(base.@offset(to - 8), u64)
+        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc)
+        let seen = 8 - (to - i)
+        hits = hits >> (seen * 8) << (seen * 8)
+        if hits != 0 : return to - 8 + hits.trailing_zeros() / 8
+        return to
+    }
+    while i < to {
+        let ch = @ptrv(base, u8, i)
+        if ch == a || ch == b || ch == c : return i
+        i++
+    }
+    return to
+}
+
+fn scan_bytes_4(data: local &[u8], from: uint, to: uint, a: u8, b: u8, c: u8, d: u8) uint $inline {
     let base = data.data
     let pa = a.to(u64) * SWAR_ONES
     let pb = b.to(u64) * SWAR_ONES
@@ -675,17 +1109,14 @@ fn scan_bytes(data: String, from: uint, to: uint, a: u8, b: u8, c: u8, d: u8, fo
     let i = from
     while to - i >= 8 {
         let word = @ptrv(base.@offset(i), u64)
-        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc)
-        if four : hits = hits | swar_match(word, pd)
+        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc) | swar_match(word, pd)
         if hits != 0 : return i + hits.trailing_zeros() / 8
         i += 8
     }
     if i == to : return to
     if to - from >= 8 {
-        // The last word, with the bytes the loop saw already masked out
         let word = @ptrv(base.@offset(to - 8), u64)
-        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc)
-        if four : hits = hits | swar_match(word, pd)
+        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc) | swar_match(word, pd)
         let seen = 8 - (to - i)
         hits = hits >> (seen * 8) << (seen * 8)
         if hits != 0 : return to - 8 + hits.trailing_zeros() / 8
@@ -693,7 +1124,38 @@ fn scan_bytes(data: String, from: uint, to: uint, a: u8, b: u8, c: u8, d: u8, fo
     }
     while i < to {
         let ch = @ptrv(base, u8, i)
-        if ch == a || ch == b || ch == c || (four && ch == d) : return i
+        if ch == a || ch == b || ch == c || ch == d : return i
+        i++
+    }
+    return to
+}
+
+fn scan_bytes_5(data: local &[u8], from: uint, to: uint, a: u8, b: u8, c: u8, d: u8, e: u8) uint $inline {
+    let base = data.data
+    let pa = a.to(u64) * SWAR_ONES
+    let pb = b.to(u64) * SWAR_ONES
+    let pc = c.to(u64) * SWAR_ONES
+    let pd = d.to(u64) * SWAR_ONES
+    let pe = e.to(u64) * SWAR_ONES
+    let i = from
+    while to - i >= 8 {
+        let word = @ptrv(base.@offset(i), u64)
+        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc) | swar_match(word, pd) | swar_match(word, pe)
+        if hits != 0 : return i + hits.trailing_zeros() / 8
+        i += 8
+    }
+    if i == to : return to
+    if to - from >= 8 {
+        let word = @ptrv(base.@offset(to - 8), u64)
+        let hits = swar_match(word, pa) | swar_match(word, pb) | swar_match(word, pc) | swar_match(word, pd) | swar_match(word, pe)
+        let seen = 8 - (to - i)
+        hits = hits >> (seen * 8) << (seen * 8)
+        if hits != 0 : return to - 8 + hits.trailing_zeros() / 8
+        return to
+    }
+    while i < to {
+        let ch = @ptrv(base, u8, i)
+        if ch == a || ch == b || ch == c || ch == d || ch == e : return i
         i++
     }
     return to

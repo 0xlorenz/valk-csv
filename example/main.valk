@@ -1,39 +1,66 @@
 use csv
 use valk.io
 
+enum Category {
+    kitchen
+    drinkware
+    appliance
+}
+
 class Product {
-    sku: String
-    name: String
+    sku: String `csv: "SKU"`
+    name: String `csv: "Product Name"`
+    category: Category (Category.kitchen)
     price: f64
     stock: uint (0)
     discontinued: bool (false)
     note: ?String
+    internal_id: uint (0) `csv: "-"`
 }
 
 fn main() {
-    let text = "sku,name,price,stock,discontinued,note
-A-1,Kettle,24.95,12,false,
-B-7,\"Mug, large\",8.5,140,false,\"says \"\"hello\"\"\"
-C-3,Toaster,39,0,true,\"two
+    let text = "SKU,Product Name,category,price,stock,discontinued,note
+A-1,Kettle,kitchen,24.95,12,false,
+B-7,\"Mug, large\",drinkware,8.5,140,false,\"says \"\"hello\"\"\"
+C-3,Toaster,appliance,39,0,true,\"two
 lines\"
 "
 
-    // Rows of fields
+    // Simple API: rows of fields
     let rows = csv.parse(text) ! panic("%{E.message} at line %{E.line}")
     println("rows: " + rows.length + ", the header first; the first product is " + rows[1][1])
 
-    // Straight into a class of your own
+    // Simple API: straight into a class with field tags and enums
     let products = csv.decode_to[Product](text) ! panic("%{E.message} at line %{E.line}")
     each products as product {
-        println(product.sku + " " + product.name + " costs " + product.price + ", " + product.stock + " in stock")
+        println(product.sku + " [" + product.category + "] " + product.name + " costs " + product.price + ", " + product.stock + " in stock")
     }
 
-    // Row by row from any io.Reader, by column name
-    let reader = csv.Reader.new(text.reader(), csv.Options { header: true })
+    // Streaming with a reusable RowDecoder[T] (resolves column indices once, zero map lookups per row)
+    let dec_reader = csv.Reader.new(text.reader(), csv.Options { header: true })
+    let dec = dec_reader.decoder[Product]() ! panic("%{E.message}")
+    let total_value = 0.0
     while true {
-        let row = reader.next_map() ! panic("%{E.message} at line %{E.line}")
-        if !isset(row) : break
-        println("line " + reader.line + ": " + (row.get("name") !? "") + " / " + (row.get("note") !? "").escape())
+        let item = dec.next() ! panic("%{E.message} at line %{E.line}")
+        if !isset(item) : break
+        total_value += item.price * item.stock.to(f64)
+    }
+    println("inventory value: " + total_value)
+
+    // Zero-copy lazy row access: next_row() + field_as[T]() + field_by_name()
+    let lazy = csv.Reader.from_string(text, csv.Options { header: true })
+    let price_col = lazy.column("price") ! panic("%{E.message}")
+    while lazy.next_row() ! panic("%{E.message} at line %{E.line}") {
+        let name = (lazy.field_by_name("Product Name") ! panic("%{E.message}")) ?? ""
+        let price = lazy.field_as[f64](price_col) ! panic("%{E.message}")
+        println("line " + lazy.line + ": " + name + " = " + price)
+    }
+
+    // Reusing one Array[String] across rows with next_into()
+    let reuse_reader = csv.Reader.from_string(text, csv.Options { header: true })
+    let row_buf = Array[String]{}
+    while reuse_reader.next_into(row_buf) ! panic("%{E.message} at line %{E.line}") {
+        println("reused row (" + row_buf.length + " fields): " + row_buf[0])
     }
 
     // And back out again, in another dialect
@@ -41,9 +68,11 @@ lines\"
     println("\n--- written back with ; ---")
     print(csv.encode_of(products, csv.Options { delimiter: ';', line_ending: "\n" }))
 
-    // A writer streams rows to any io.Writer
+    // Streaming field-by-field writer to any io.Writer
     let writer = csv.Writer.new(io.stdout(), csv.Options { line_ending: "\n" })
-    writer.write_row(.{ "total", products.length }) ! panic("%{E.message}")
+    writer.write_field("total") ! panic("%{E.message}")
+    writer.write_field(products.length) ! panic("%{E.message}")
+    writer.end_row() ! panic("%{E.message}")
     writer.flush() ! panic("%{E.message}")
 
     // A file that breaks the rules says where

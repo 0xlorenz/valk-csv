@@ -1,0 +1,246 @@
+use csv
+use valk.io
+use valk.fs
+
+// A stream that hands out one scripted chunk per read call and records how many reads occurred.
+// Throws `.read` if asked for more chunks than scripted (proving no blocking read happened).
+class ScriptedReader is io.Reader {
+    chunks: Array[String]
+    calls: uint (0)
+    fail_after: bool (false)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if this.calls >= this.chunks.length {
+            if this.fail_after : throw .read
+            return 0
+        }
+        let chunk = this.chunks[this.calls]
+        this.calls++
+        let count = chunk.length > buf.length ? buf.length : chunk.length
+        let i: uint = 0
+        while i < count {
+            buf[i] = chunk[i]
+            i++
+        }
+        return count
+    }
+}
+
+// A stream that fails once on the second read and then continues cleanly on subsequent reads.
+class RecoverableReader is io.Reader {
+    step: uint (0)
+    tail: String ("c,d\n")
+    tail_at: uint (0)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        this.step++
+        if this.step == 1 {
+            buf[0] = 'a'
+            buf[1] = ','
+            return 2
+        }
+        if this.step == 2 : throw .timeout
+        let rem = this.tail.length - this.tail_at
+        if rem == 0 : return 0
+        let count = rem > buf.length ? buf.length : rem
+        let i: uint = 0
+        while i < count {
+            buf[i] = this.tail[this.tail_at + i]
+            i++
+        }
+        this.tail_at += count
+        return count
+    }
+}
+
+fn open_fd_count() ?uint {
+    let entries = fs.read_dir("/proc/self/fd") ! return null
+    let count: uint = 0
+    while true {
+        let entry = entries.next() ! break
+        if !isset(entry) : break
+        count++
+    }
+    return count
+}
+
+test "Reader.open closes its file automatically at EOF without close()" {
+    let path = temp_path("autoclose.csv")
+    fs.write(path, "a,b\n1,2\n") ! { assert(false) return }
+
+    let before = open_fd_count()
+    // Keep every Reader alive in an array so GC cannot mask an unclosed file descriptor
+    let readers = Array[csv.Reader]{}
+    let i: uint = 0
+    while i < 64 {
+        let reader = csv.Reader.open(path) ! { assert(false) return }
+        let r1 = reader.next() ! { assert(false) return }
+        let r2 = reader.next() ! { assert(false) return }
+        let r3 = reader.next() ! { assert(false) return }
+        assert(isset(r1) && r1 == .{ "a", "b" })
+        assert(isset(r2) && r2 == .{ "1", "2" })
+        assert(!isset(r3))
+        readers.append(reader)
+        i++
+    }
+    let after = open_fd_count()
+    if isset(before) && isset(after) {
+        // Allow small runtime noise, but 64 leaked FDs would far exceed +8
+        assert(after <= before + 8)
+    }
+    // Calling close() after EOF is safe and idempotent
+    each readers as r : r.close()
+    fs.delete_file(path) _
+}
+
+test "Reader.skip_bom does not block on short non-BOM streams" {
+    // 2-byte initial row "1\n": skip_bom must return after 1 read without asking for a 3rd byte
+    let short_src = ScriptedReader { chunks: .{ "1\n" }, fail_after: true }
+    let reader = csv.Reader.new(short_src)
+    let row = reader.next() ! {
+        println("short stream failed: " + E.message)
+        assert(false)
+        return
+    }
+    assert(isset(row) && row == .{ "1" })
+    assert(short_src.calls == 1)
+
+    // First byte is 0xef, second byte is NOT 0xbb: must stop checking after 2 bytes
+    let two_byte_src = ScriptedReader { chunks: .{ bytes(.{ 0xef }), "a\n" }, fail_after: true }
+    let r2 = csv.Reader.new(two_byte_src)
+    let row2 = r2.next() ! {
+        println("2-byte prefix failed: " + E.message)
+        assert(false)
+        return
+    }
+    assert(isset(row2) && row2 == .{ bytes(.{ 0xef }) + "a" })
+    assert(two_byte_src.calls == 2)
+
+    // Real BOM arriving one byte at a time
+    let bom_src = ScriptedReader { chunks: .{ bytes(.{ 0xef }), bytes(.{ 0xbb }), bytes(.{ 0xbf }), "ok\n" } }
+    let r3 = csv.Reader.new(bom_src)
+    let row3 = r3.next() ! { assert(false) return }
+    assert(isset(row3) && row3 == .{ "ok" })
+}
+
+test "Mid-row errors reset parser state cleanly" {
+    // Syntax error mid-row: subsequent calls do not carry stale in_row/in_field state
+    let reader = csv.Reader.from_string("a,b\"c\nd,e\n", csv.Options { strict: true })
+    let saw_syntax = false
+    reader.next() ! {
+        assert(E is .syntax)
+        assert(E.line == 1 && E.column == 4)
+        saw_syntax = true
+    }
+    assert(saw_syntax)
+
+    // IO error mid-row preserves underlying error name and leaves reader state clean
+    let rec = csv.Reader.new(RecoverableReader {}, null, 4)
+    let saw_io = false
+    rec.next() ! {
+        assert(E is .io)
+        assert(E.message.contains("timeout"))
+        assert(E.line == 1)
+        saw_io = true
+    }
+    assert(saw_io)
+    // Next read gets the new chunk cleanly without panicking or carrying stale row state
+    let next = rec.next() ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(isset(next) && next == .{ "c", "d" })
+}
+
+test "DoS limit: max_row_size" {
+    // Exact boundary (10 bytes before line ending) succeeds both whole and trickled
+    let opts = csv.Options { max_row_size: 10 }
+    assert(reads_as("1234567890\r\nabcdefghij\n", .{ .{ "1234567890" }, .{ "abcdefghij" } }, opts))
+
+    // Exceeding by 1 byte throws .limit in both whole and trickled reads
+    let e = error_of("12345678901\n", opts) ?! { assert(false) return }
+    assert(e.code == "limit")
+    assert(e.line == 1)
+    assert(e.message.contains("10 bytes"))
+
+    // Unclosed quote exceeding max_row_size stops with .limit instead of growing unboundedly
+    let unclosed = error_of("\"123456789012345", opts) ?! { assert(false) return }
+    assert(unclosed.code == "limit")
+    assert(unclosed.line == 1)
+
+    // 0 disables the limit
+    assert(reads_as("12345678901234567890\n", .{ .{ "12345678901234567890" } }, csv.Options { max_row_size: 0 }))
+
+    // Passing a huge chunk_size is clamped safely instead of overflowing
+    let huge = csv.Reader.new(TrickleReader { text: "a,b\n1,2\n", step: 4 }, null, uint.$max)
+    let r = huge.next() ! { assert(false) return }
+    assert(isset(r) && r == .{ "a", "b" })
+}
+
+test "DoS limit: max_fields" {
+    let opts = csv.Options { max_fields: 3 }
+    assert(reads_as("a,b,c\n1,2,3\n", .{ .{ "a", "b", "c" }, .{ "1", "2", "3" } }, opts))
+
+    let e = error_of("a,b,c,d\n", opts) ?! { assert(false) return }
+    assert(e.code == "limit")
+    assert(e.line == 1)
+    assert(e.column == 7)
+    assert(e.message.contains("3 fields"))
+
+    // 0 disables the limit
+    assert(reads_as("a,b,c,d,e\n", .{ .{ "a", "b", "c", "d", "e" } }, csv.Options { max_fields: 0 }))
+}
+
+test "DoS limit: max_rows" {
+    // Trailing empty lines and comments do not count as rows
+    let opts = csv.Options { max_rows: 2, comment: '#' }
+    assert(reads_as("a,b\n1,2\n\n# trailing comment\n", .{ .{ "a", "b" }, .{ "1", "2" } }, opts))
+
+    // 3rd row triggers .limit pointing at line 3
+    let e = error_of("a,b\n1,2\n3,4\n", opts) ?! { assert(false) return }
+    assert(e.code == "limit")
+    assert(e.line == 3)
+    assert(e.column == 1)
+    assert(e.message.contains("2 rows"))
+
+    // With header: true, the header does not count toward max_rows
+    let h_opts = csv.Options { header: true, max_rows: 2 }
+    let maps = csv.parse_maps("k,v\na,1\nb,2\n", h_opts) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(maps.length == 2)
+
+    let failed = false
+    csv.parse_maps("k,v\na,1\nb,2\nc,3\n", h_opts) ! {
+        assert(E is .limit)
+        assert(E.line == 4)
+        failed = true
+    }
+    assert(failed)
+
+    // 0 disables the limit
+    assert(reads_as("1\n2\n3\n4\n", .{ .{ "1" }, .{ "2" }, .{ "3" }, .{ "4" } }, csv.Options { max_rows: 0 }))
+}
+
+test "Underlying I/O error details are preserved" {
+    let open_failed = false
+    csv.Reader.open(__DIR__ + "/definitely-missing-file.csv") ! {
+        assert(E is .io)
+        assert(E.message.contains("open"))
+        open_failed = true
+    }
+    assert(open_failed)
+
+    let write_failed = false
+    let writer = csv.Writer.new(FailingWriter {})
+    writer.write_row(.{ "a", "b" }) ! { assert(false) return }
+    writer.flush() ! {
+        assert(E is .io)
+        assert(E.message.contains("write"))
+        write_failed = true
+    }
+    assert(write_failed)
+}

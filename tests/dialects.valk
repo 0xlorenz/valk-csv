@@ -1,0 +1,81 @@
+use csv
+
+test "Quoting disabled: raw TSV and literal quotes" {
+    let raw_tsv = csv.Options { delimiter: '\t', quoting: false, line_ending: "\n" }
+    assert(reads_as("a\t\"hello\"\tb\"c\n1\t\"open\t3\n", .{ .{ "a", "\"hello\"", "b\"c" }, .{ "1", "\"open", "3" } }, raw_tsv))
+
+    // Strict mode with quoting: false still checks field counts without complaining about quotes
+    let strict_raw = csv.Options { delimiter: ',', quoting: false, strict: true }
+    assert(reads_as("a\"b,c\n\"d,e\"\n", .{ .{ "a\"b", "c" }, .{ "\"d", "e\"" } }, strict_raw))
+    let bad = error_of("a,b\n1,2,3\n", strict_raw) ?! { assert(false) return }
+    assert(bad.code == "fields")
+
+    // Writing with quoting: false never adds quotes
+    let encoded = csv.encode(.{ .{ "a", "\"quoted\"", " space " }, .{ "" } }, raw_tsv)
+    assert(encoded == "a\t\"quoted\"\t space \n\n")
+}
+
+test "Escape character inside quoted and unquoted fields" {
+    let esc = csv.Options { escape: '\\', line_ending: "\n" }
+
+    // Inside quoted fields: \" and \\ and escaped newlines, plus standard ""
+    assert(reads_as("\"say \\\"hi\\\" and \\\\\",\"doubled \"\"q\"\"\"\n", .{ .{ "say \"hi\" and \\", "doubled \"q\"" } }, esc))
+    assert(reads_as("\"line1\\\nline2\",x\ny,z\n", .{ .{ "line1\nline2", "x" }, .{ "y", "z" } }, esc))
+
+    // Unquoted fields with escaped delimiter, escape char, and newline
+    assert(reads_as("a\\,b,c\\\\d,e\n", .{ .{ "a,b", "c\\d", "e" } }, esc))
+
+    // Trim preserves escaped trailing space, trims unescaped trailing space
+    let esc_trim = csv.Options { escape: '\\', trim: true }
+    assert(reads_as("  a\\  , b\\\\  \n", .{ .{ "a ", "b\\" } }, esc_trim))
+
+    // Unclosed quoted field ending with a dangling escape byte is a syntax error
+    let dangling = error_of("\"abc\\", esc) ?! { assert(false) return }
+    assert(dangling.code == "syntax")
+
+    // Round-trip writing and reading with escape: '\\' (quoting enabled)
+    let rows: Array[Array[String]] = .{
+        .{ "plain", "a,b", "say \"hi\"", "back\\slash", "both\\\"here", "two\nlines" }
+        .{ " leading", "trailing ", "", "end\\" }
+    }
+    let text = csv.encode(rows, esc)
+    assert(reads_as(text, rows, esc))
+
+    // Round-trip with quoting: false and escape: '\\'
+    let raw_esc = csv.Options { quoting: false, escape: '\\', comment: '#', line_ending: "\n" }
+    let raw_rows: Array[Array[String]] = .{
+        .{ "#notcomment", "a,b", "c\\d", "line\nbreak", "quote\"ok" }
+        .{ "x", "y", "z", "w", "v" }
+    }
+    let raw_text = csv.encode(raw_rows, raw_esc)
+    assert(reads_as(raw_text, raw_rows, raw_esc))
+}
+
+test "skip_rows skips preamble lines before header and data" {
+    let input = bom() + "Generated Report\r\nDate: 2026-01-01\nname,age\nAda,36\nBob,41\n"
+    let opts = csv.Options { skip_rows: 2, header: true }
+
+    let reader = csv.Reader.from_string(input, opts)
+    let hdr = reader.header() ! { assert(false) return }
+    assert(hdr == .{ "name", "age" })
+    let r1 = reader.next_map() ! { assert(false) return }
+    assert(isset(r1) && (r1.get("name") !? "") == "Ada" && reader.line == 4)
+    let r2 = reader.next_map() ! { assert(false) return }
+    assert(isset(r2) && (r2.get("name") !? "") == "Bob" && reader.line == 5)
+    let done = reader.next_map() ! { assert(false) return }
+    assert(!isset(done))
+
+    // Also works with trickled streaming and without header
+    assert(reads_as(input, .{ .{ "name", "age" }, .{ "Ada", "36" }, .{ "Bob", "41" } }, csv.Options { skip_rows: 2 }))
+
+    // Skipping more lines than exist yields no rows
+    assert(reads_as("only\ntwo\n", Array[Array[String]]{}, csv.Options { skip_rows: 5 }))
+}
+
+test "Trimmed quoted fields with trailing spaces and non-blank text" {
+    let trim_opts = csv.Options { trim: true }
+    // Trailing spaces after closing quote are stripped without corrupting the value
+    assert(reads_as("  \"hello\"   ,  \"a \"\"b\"\"\"  \n", .{ .{ "hello", "a \"b\"" } }, trim_opts))
+    // Non-blank text after closing quote still joins and trims trailing blanks
+    assert(reads_as("\"hello\"  world  ,next\n", .{ .{ "hello  world", "next" } }, trim_opts))
+}

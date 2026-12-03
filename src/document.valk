@@ -10,13 +10,16 @@
 + fn parse(text: String, options: ?Options (null)) Array[Array[String]] !Error {
     let reader = Reader.from_string(text, options)
     reader.use_header = false
-    let rows = Array[Array[String]]{}
-    while true {
-        let row = reader.next() !>
-        if !isset(row) : break
-        rows.append(row)
-    }
-    return rows
+    return collect_rows(reader) !>
+}
+
+/// Reads CSV bytes into rows of fields.
+///
+/// Behaves like `parse`, accepting any byte slice (such as a `ByteBuffer` view or stack buffer).
++ fn parse_bytes(data: local &[u8], options: ?Options (null)) Array[Array[String]] !Error {
+    let reader = Reader.from_bytes(data, options)
+    reader.use_header = false
+    return collect_rows(reader) !>
 }
 
 /// Reads CSV text whose first row is a header into one map per row, from column name to field.
@@ -30,13 +33,14 @@
 + fn parse_maps(text: String, options: ?Options (null)) Array[Map[String]] !Error {
     let reader = Reader.from_string(text, options)
     reader.use_header = true
-    let maps = Array[Map[String]]{}
-    while true {
-        let map = reader.next_map() !>
-        if !isset(map) : break
-        maps.append(map)
-    }
-    return maps
+    return collect_maps(reader) !>
+}
+
+/// Reads CSV bytes whose first row is a header into one map per row, from column name to field.
++ fn parse_maps_bytes(data: local &[u8], options: ?Options (null)) Array[Map[String]] !Error {
+    let reader = Reader.from_bytes(data, options)
+    reader.use_header = true
+    return collect_maps(reader) !>
 }
 
 /// Reads CSV text whose first row is a header into objects of your own class or struct.
@@ -45,9 +49,10 @@
 /// tags customize column mapping: `$tag(csv: "Header Name")` (or `` `csv: "Header Name"` ``)
 /// matches a renamed column, and `$tag(csv: "-")` skips a field (using its default value). The
 /// text converts to the type of the field: numbers, `true`/`false` (also `yes`/`no` and `1`/`0`,
-/// in any case) and strings, or a nullable one of those. An empty field gives `null` for a
-/// nullable field and the default for a field that has one. A field that is neither nullable nor
-/// has a default must have a column, and every number and bool must read.
+/// in any case), enums (by variant name, string value, or underlying integer), and strings, or a
+/// nullable one of those. An empty field gives `null` for a nullable field and the default for a
+/// field that has one. A field that is neither nullable nor has a default must have a column, and
+/// every number, bool, and enum must read.
 ///
 /// ```valk
 /// class User {
@@ -61,12 +66,86 @@
 + fn decode_to[T](text: String, options: ?Options (null)) Array[T] !Error {
     let reader = Reader.from_string(text, options)
     reader.use_header = true
-    let items = Array[T]{}
-    let row = Array[String]{}
+    return collect_decoded[T](reader) !>
+}
+
+/// Reads CSV bytes whose first row is a header into objects of class or struct `T`.
++ fn decode_bytes_to[T](data: local &[u8], options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.from_bytes(data, options)
+    reader.use_header = true
+    return collect_decoded[T](reader) !>
+}
+
+/// Reads headerless CSV text into objects of class or struct `T` by mapping non-skipped fields
+/// in declaration order to columns `0, 1, 2, ...`.
++ fn decode_positional[T](text: String, options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.from_string(text, options)
+    reader.use_header = false
+    return collect_decoded_positional[T](reader) !>
+}
+
+/// Reads headerless CSV bytes into objects of class or struct `T` by mapping non-skipped fields
+/// in declaration order to columns `0, 1, 2, ...`.
++ fn decode_bytes_positional[T](data: local &[u8], options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.from_bytes(data, options)
+    reader.use_header = false
+    return collect_decoded_positional[T](reader) !>
+}
+
+/// Reads headerless CSV text into objects of class or struct `T` using caller-supplied `columns`
+/// as the column names.
++ fn decode_with_header[T](text: String, columns: Array[String], options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.from_string(text, options)
+    reader.set_header(columns)
+    return collect_decoded[T](reader) !>
+}
+
+/// Reads headerless CSV bytes into objects of class or struct `T` using caller-supplied `columns`
+/// as the column names.
++ fn decode_bytes_with_header[T](data: local &[u8], columns: Array[String], options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.from_bytes(data, options)
+    reader.set_header(columns)
+    return collect_decoded[T](reader) !>
+}
+
+fn collect_rows(reader: Reader) Array[Array[String]] !Error {
+    let rows = Array[Array[String]]{}
     while true {
-        let read = reader.next_into(row) !>
-        if !read : break
-        items.append(decode_row[T](reader, row) !>)
+        let row = reader.next() !>
+        if !isset(row) : break
+        rows.append(row)
+    }
+    return rows
+}
+
+fn collect_maps(reader: Reader) Array[Map[String]] !Error {
+    let maps = Array[Map[String]]{}
+    while true {
+        let map = reader.next_map() !>
+        if !isset(map) : break
+        maps.append(map)
+    }
+    return maps
+}
+
+fn collect_decoded[T](reader: Reader) Array[T] !Error {
+    let dec = reader.decoder[T]() !>
+    let items = Array[T]{}
+    while true {
+        let item = dec.next() !>
+        if !isset(item) : break
+        items.append(item)
+    }
+    return items
+}
+
+fn collect_decoded_positional[T](reader: Reader) Array[T] !Error {
+    let dec = reader.decoder_positional[T]()
+    let items = Array[T]{}
+    while true {
+        let item = dec.next() !>
+        if !isset(item) : break
+        items.append(item)
     }
     return items
 }

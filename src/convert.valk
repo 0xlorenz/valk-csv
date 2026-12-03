@@ -1,13 +1,164 @@
 @ignore_access
 
-// Rows into the fields of a class, and back. These are generated for the caller's own types,
-// whose fields are usually private to the caller's package, hence the access override.
+// Rows into the fields of a class or struct, and back. These are generated for the caller's own
+// types, whose fields are usually private to the caller's package, hence the access override.
 
-// One row as `T`, each field read from the column with its name (or `csv` tag)
-fn decode_row[T](reader: Reader, row: Array[String]) T !Error {
+/// Decodes rows from a `Reader` into objects of class or struct `T`.
+///
+/// Created via `reader.decoder[T]()` (by column name) or `reader.decoder_positional[T]()` (by
+/// declaration order for headerless CSVs). Column indices are resolved once up front, so each row
+/// decodes lazily with zero hash-map lookups, zero intermediate row arrays, and zero string
+/// allocations for numeric, boolean, and enum fields.
+///
+/// ```valk
+/// let reader = csv.Reader.open("users.csv", csv.Options { header: true }) ! panic(E.message)
+/// let dec = reader.decoder[User]() ! panic(E.message)
+/// while true {
+///     let user = dec.next() ! panic("%{E.message} at line %{E.line}")
+///     if !isset(user) : break
+///     println(user.name)
+/// }
+/// ```
++ class RowDecoder[T] {
+    reader: Reader
+    // Column index per non-skipped property of T in declaration order; -1 means absent/defaulted
+    indices: Array[int]
+
+    static fn for_header(reader: Reader) RowDecoder[T] !Error {
+        #if !T.$is_structural
+        #error "CSV rows can only be read into a class or a struct"
+        #else
+        let indices = Array[int]{}
+        let has_header = reader.header_row.length > 0
+        #loop properties T as prop
+        #if prop.$tag("csv") == "-"
+        #if !prop.$has_default_value
+        #error "Skipped CSV property has no default value"
+        #end
+        #else
+        indices.append(<{
+            if !has_header : return -1
+            let col_name = prop.$tag("csv", prop.name)
+            let idx = reader.columns.get(col_name) ! {
+                #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+                return -1
+                #else
+                throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+                #end
+            }
+            return idx.to(int)
+        })
+        #end
+        #end
+        return RowDecoder[T] { reader: reader, indices: indices }
+        #end
+    }
+
+    static fn positional(reader: Reader) RowDecoder[T] {
+        #if !T.$is_structural
+        #error "CSV rows can only be read into a class or a struct"
+        #else
+        let indices = Array[int]{}
+        let col: int = 0
+        #loop properties T as prop
+        #if prop.$tag("csv") == "-"
+        #if !prop.$has_default_value
+        #error "Skipped CSV property has no default value"
+        #end
+        #else
+        indices.append(col)
+        col++
+        #end
+        #end
+        return RowDecoder[T] { reader: reader, indices: indices }
+        #end
+    }
+
+    /// Reads the next row from the underlying `Reader` and decodes it into `T`, or returns `null`
+    /// after the last row.
+    + fn next() ?T !Error {
+        let read = this.reader.next_row() !>
+        if !read : return null
+        return this.decode_current() !>
+    }
+
+    /// Decodes the reader's current row (after `reader.next_row()` returned `true`) into `T`.
+    + fn decode_current() T !Error {
+        #if !T.$is_structural
+        #error "CSV rows can only be read into a class or a struct"
+        #else
+        let reader = this.reader
+        let indices = this.indices
+        let slot: uint = 0
+        let count = reader.field_count
+        return T {
+            #loop properties T as prop
+            prop: <{
+                #if prop.$tag("csv") == "-"
+                #if prop.$has_default_value
+                return prop.$default_value
+                #else
+                #error "Skipped CSV property has no default value"
+                #end
+                #else
+                let col_idx = indices[slot]
+                slot++
+                if col_idx < 0 {
+                    #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+                    return prop.$default_value
+                    #else
+                    let col_name = prop.$tag("csv", prop.name)
+                    throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+                    #end
+                }
+                let index = col_idx.to(uint)
+                if index >= count {
+                    #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+                    return prop.$default_value
+                    #else
+                    return parse_empty_field[prop](prop.$tag("csv", prop.name), reader, index) !>
+                    #end
+                }
+                #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+                if reader.make_field_bytes(index).length == 0 : return prop.$default_value
+                #end
+                return parse_field_bytes[prop](reader, index, prop.$tag("csv", prop.name)) !>
+                #end
+            }
+            #end
+        }
+        #end
+    }
+}
+
+// Validates that every required property of `T` exists in `reader.columns`
+fn validate_header_for[T](reader: Reader) !Error {
     #if !T.$is_structural
     #error "CSV rows can only be read into a class or a struct"
     #else
+    #loop properties T as prop
+    #if prop.$tag("csv") == "-"
+    #if !prop.$has_default_value
+    #error "Skipped CSV property has no default value"
+    #end
+    #elif !(prop.$has_explicit_default_value || prop.$type.$is_nullable)
+    {
+        let col_name = prop.$tag("csv", prop.name)
+        if !reader.columns.has(col_name) {
+            throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+        }
+    }
+    #end
+    #end
+    #end
+}
+
+// Decodes the reader's current row lazily without allocating an intermediate Array[String]
+fn decode_current_row[T](reader: Reader) T !Error {
+    #if !T.$is_structural
+    #error "CSV rows can only be read into a class or a struct"
+    #else
+    let count = reader.field_count
     return T {
         #loop properties T as prop
         prop: <{
@@ -26,12 +177,17 @@ fn decode_row[T](reader: Reader, row: Array[String]) T !Error {
                 throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
                 #end
             }
-            // A row shorter than the header has empty fields at the end
-            let text = row.get(index) !? ""
+            if index >= count {
+                #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+                return prop.$default_value
+                #else
+                return parse_empty_field[prop](col_name, reader, index) !>
+                #end
+            }
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-            if text.length == 0 : return prop.$default_value
+            if reader.make_field_bytes(index).length == 0 : return prop.$default_value
             #end
-            return field_to[prop](text, col_name, reader, index) !>
+            return parse_field_bytes[prop](reader, index, col_name) !>
             #end
         }
         #end
@@ -39,92 +195,245 @@ fn decode_row[T](reader: Reader, row: Array[String]) T !Error {
     #end
 }
 
-// One field as the type `P`; the field's position is only computed for an error
-fn field_to[P](text: String, name: String, reader: Reader, index: uint) P !Error {
+// Empty field (from a short row) converted to `P`
+fn parse_empty_field[P](name: String, reader: Reader, index: uint) P !Error {
     #if P.$is_nullable
-    if text.length == 0 : return null
-    return field_to[nonnull(P)](text, name, reader, index) !>
-    #elif P.$is_type_of(String)
-    return text
-    #elif P.$is_bool
-    let word = trim_blanks(text)
-    if word == "1" || word.equals_ignore_ascii_case("true") || word.equals_ignore_ascii_case("yes") : return true
-    if word == "0" || word.equals_ignore_ascii_case("false") || word.equals_ignore_ascii_case("no") : return false
-    let line, column = reader.field_position(index)
-    throw .type("'" + text + "' in column '" + name + "' is not true or false", line, column)
+    return null
     #elif P.$is_enum
-    #error "A CSV field cannot be read into an enum; read it as a String or a number and convert it"
+    let line, column = reader.field_position(index)
+    throw .type(field_error_prefix("", name) + " is not a valid enum value", line, column)
+    #elif P.$is_type_of(String)
+    return ""
+    #elif P.$is_bool
+    let line, column = reader.field_position(index)
+    throw .type(field_error_prefix("", name) + " is not true or false", line, column)
     #elif P.$is_integer
-    return trim_blanks(text).to_number[P]() ! {
-        let line, column = reader.field_position(index)
-        throw .type("'" + text + "' in column '" + name + "' is not a whole number that fits", line, column)
-    }
+    let line, column = reader.field_position(index)
+    throw .type(field_error_prefix("", name) + " is not a whole number that fits", line, column)
     #elif P.$is_float
-    return trim_blanks(text).to_number[P]() ! {
-        let line, column = reader.field_position(index)
-        throw .type("'" + text + "' in column '" + name + "' is not a number", line, column)
-    }
+    let line, column = reader.field_position(index)
+    throw .type(field_error_prefix("", name) + " is not a number", line, column)
     #else
-    #error "A CSV field can only be read into a String, a number or a bool, or a nullable one of those"
+    #error "A CSV field can only be read into a String, a number, a bool, an enum, or a nullable one of those"
     #end
 }
 
-// The column names of the fields of `T` in order: the header row
-fn header_of[T]() Array[String] {
+// Parses field `index` of `reader`'s current row directly into `P` without allocating a `String`
+// for numbers, bools, or enums. Positions are computed only on error.
+fn parse_field_bytes[P](reader: Reader, index: uint, name: ?String) P !Error {
+    #if P.$is_nullable
+    if reader.make_field_bytes(index).length == 0 : return null
+    return parse_field_bytes[nonnull(P)](reader, index, name) !>
+    #elif P.$is_enum
+    let raw = reader.make_field_bytes(index)
+    let word = trim_blanks_bytes(raw)
+    each P.items() as item {
+        if word.equals(item.name()) || word.equals(item.to(String)) : return item
+    }
+    #if P.$is_integer
+    #if P.$is_signed
+    let parsed = word.to_int() ! {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a valid enum value", line, column)
+    }
+    each P.items() as item {
+        if item.to(int) == parsed : return item
+    }
+    #else
+    let parsed = word.to_uint() ! {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a valid enum value", line, column)
+    }
+    each P.items() as item {
+        if item.to(uint) == parsed : return item
+    }
+    #end
+    #end
+    let line, column = reader.field_position(index)
+    throw .type(field_error_prefix(raw.to_string(), name) + " is not a valid enum value", line, column)
+    #elif P.$is_type_of(String)
+    return reader.make_field(index)
+    #elif P.$is_bool
+    let raw = reader.make_field_bytes(index)
+    let word = trim_blanks_bytes(raw)
+    if word.equals("1") || word.equals_ignore_ascii_case("true") || word.equals_ignore_ascii_case("yes") : return true
+    if word.equals("0") || word.equals_ignore_ascii_case("false") || word.equals_ignore_ascii_case("no") : return false
+    let line, column = reader.field_position(index)
+    throw .type(field_error_prefix(raw.to_string(), name) + " is not true or false", line, column)
+    #elif P.$is_integer
+    let raw = reader.make_field_bytes(index)
+    let word = trim_blanks_bytes(raw)
+    #if P.$is_signed
+    let v = word.to_int() ! {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a whole number that fits", line, column)
+    }
+    if v < P.$min.to(int) || v > P.$max.to(int) {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a whole number that fits", line, column)
+    }
+    return v.to(P)
+    #else
+    let v = word.to_uint() ! {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a whole number that fits", line, column)
+    }
+    if v > P.$max.to(uint) {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a whole number that fits", line, column)
+    }
+    return v.to(P)
+    #end
+    #elif P.$is_float
+    let raw = reader.make_field_bytes(index)
+    let word = trim_blanks_bytes(raw)
+    let f = word.to_float() ! {
+        let line, column = reader.field_position(index)
+        throw .type(field_error_prefix(raw.to_string(), name) + " is not a number", line, column)
+    }
+    return f.to(P)
+    #else
+    #error "A CSV field can only be read into a String, a number, a bool, an enum, or a nullable one of those"
+    #end
+}
+
+fn field_error_prefix(text: String, name: ?String) String {
+    if isset(name) : return "'" + text + "' in column '" + name + "'"
+    return "'" + text + "'"
+}
+
+// Writes the column header row for class or struct `T` directly into `writer.buffer`
+fn write_struct_header[T](writer: Writer) {
     #if !T.$is_structural
     #error "Only a class or a struct can be written as a CSV row"
     #else
-    let names = Array[String]{}
+    let buffer = writer.buffer
+    let options = writer.options
+    let bom_first = writer.ensure_started()
+    let row_start = buffer.length
+    let field_index: uint = 0
     #loop properties T as prop
     #if prop.$tag("csv") != "-"
-    names.append(prop.$tag("csv", prop.name))
+    if field_index > 0 : buffer.write_byte(options.delimiter)
+    writer.put_field_bytes(prop.$tag("csv", prop.name).view(), field_index == 0, bom_first && field_index == 0)
+    field_index++
     #end
     #end
-    return names
+    if field_index == 1 && options.quoting && !options.quote_all && buffer.length == row_start {
+        buffer.write_byte(options.quote)
+        buffer.write_byte(options.quote)
+    }
+    buffer.write(options.line_ending)
     #end
 }
 
-// The fields of a class or struct as text, in the order of `header_of`
-fn row_of(item: $T) Array[String] {
+// Writes the fields of a class or struct directly into `writer.buffer` without allocating a row
+// array or temporary strings for numbers, bools, or enums
+fn write_struct_row(writer: Writer, item: $T) {
     #if !T.$is_structural
     #error "Only a class or a struct can be written as a CSV row"
     #else
-    let row = Array[String]{}
+    let buffer = writer.buffer
+    let options = writer.options
+    let bom_first = writer.ensure_started()
+    let row_start = buffer.length
+    let field_index: uint = 0
     #loop object item as prop
     #if prop.$tag("csv") != "-"
-    row.append(field_text(prop))
+    if field_index > 0 : buffer.write_byte(options.delimiter)
+    write_field_value(writer, prop, field_index == 0, bom_first && field_index == 0)
+    field_index++
     #end
     #end
-    return row
+    if field_index == 1 && options.quoting && !options.quote_all && buffer.length == row_start {
+        buffer.write_byte(options.quote)
+        buffer.write_byte(options.quote)
+    }
+    buffer.write(options.line_ending)
     #end
 }
 
-// A value as the text of a field; null is an empty field
-fn field_text(value: $V) String {
+fn write_field_value(writer: Writer, value: $V, first: bool, at_start: bool) {
     #if V.$is_nullable
-    if !isset(value) : return ""
-    return field_text(value)
-    #elif V.$is_type_of(String)
-    return value
-    #elif V.$is_bool
-    return value ? "true" : "false"
+    if !isset(value) {
+        if writer.options.quoting && writer.options.quote_all {
+            writer.buffer.write_byte(writer.options.quote)
+            writer.buffer.write_byte(writer.options.quote)
+        }
+        return
+    }
+    write_field_value(writer, value, first, at_start)
     #elif V.$is_enum
-    #error "A CSV field cannot be written from an enum; convert it to a String or a number"
+    writer.put_field_bytes(value.to(String).view(), first, at_start)
+    #elif V.$is_type_of(String)
+    writer.put_field_bytes(value.view(), first, at_start)
+    #elif V.$is_bool
+    let text = value ? "true" : "false"
+    writer.put_field_bytes(text.view(), first, at_start)
     #elif V.$is_float
-    return value.to_shortest_string()
+    let buf: [u8 x 64] = { 0... }
+    let slice: local mut &[u8] = &buf
+    let len = value.to_shortest_string_in(slice)
+    writer.put_field_bytes(slice.view(0, len), first, at_start)
     #elif V.$is_integer
-    return value.to_string()
+    let opts = writer.options
+    if !opts.quote_all && opts.comment == 0 && (opts.delimiter < '-' || opts.delimiter > '9') && (!opts.quoting || opts.quote < '-' || opts.quote > '9') && (opts.escape == 0 || opts.escape < '-' || opts.escape > '9') {
+        #if V.$is_signed
+        writer.buffer.write_int_ascii(value.to(int))
+        #else
+        writer.buffer.write_uint_ascii(value.to(uint))
+        #end
+        return
+    }
+    let buf: [u8 x 24] = { 0... }
+    let slice: local mut &[u8] = &buf
+    #if V.$is_signed
+    let len = format_int_decimal(value.to(int), slice)
     #else
-    #error "A CSV field can only be written from a String, a number or a bool, or a nullable one of those"
+    let len = format_uint_decimal(value.to(uint), slice)
+    #end
+    writer.put_field_bytes(slice.view(0, len), first, at_start)
+    #else
+    #error "A CSV field can only be written from a String, a number, a bool, an enum, or a nullable one of those"
     #end
 }
 
-// Numbers and bools may have spaces around them
-fn trim_blanks(text: String) String {
+fn format_uint_decimal(v: uint, buf: local mut &[u8]) uint {
+    if v == 0 {
+        buf[0] = '0'
+        return 1
+    }
+    let tmp: [u8 x 24] = { 0... }
+    let n: uint = 0
+    let x = v
+    while x > 0 {
+        tmp[n] = ('0'.to(uint) + (x % 10)).to(u8)
+        x /= 10
+        n++
+    }
+    let i: uint = 0
+    while i < n {
+        buf[i] = tmp[n - 1 - i]
+        i++
+    }
+    return n
+}
+
+fn format_int_decimal(v: int, buf: local mut &[u8]) uint {
+    if v < 0 {
+        buf[0] = '-'
+        let uv: uint = (0 - (v + 1)).to(uint) + 1
+        let n = format_uint_decimal(uv, buf.view(1, buf.length - 1))
+        return n + 1
+    }
+    return format_uint_decimal(v.to(uint), buf)
+}
+
+// Numbers, bools, and enums may have spaces or tabs around them
+fn trim_blanks_bytes(data: &[u8]) &[u8] $inline {
     let start: uint = 0
-    let end = text.length
-    while start < end && (text[start] == ' ' || text[start] == '\t') : start++
-    while end > start && (text[end - 1] == ' ' || text[end - 1] == '\t') : end--
-    if start == 0 && end == text.length : return text
-    return text.range(start, end - start)
+    let end = data.length
+    while start < end && (data[start] == ' ' || data[start] == '\t') : start++
+    while end > start && (data[end - 1] == ' ' || data[end - 1] == '\t') : end--
+    return data.view(start, end - start)
 }

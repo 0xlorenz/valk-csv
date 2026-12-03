@@ -1,0 +1,334 @@
+use csv
+use valk.fs
+
+enum Priority {
+    low
+    medium
+    high
+}
+
+enum StatusCode : i16 {
+    err (-1)
+    ok (0)
+    created (201)
+}
+
+enum Role : String {
+    admin ("ADMIN")
+    editor ("EDITOR")
+    viewer ("VIEWER")
+}
+
+class Ticket {
+    id: uint
+    title: String
+    priority: Priority
+    code: StatusCode
+    role: Role
+    fallback: Priority (Priority.low)
+    optional_role: ?Role
+    internal: int (99) `csv: "-"`
+}
+
+struct SingleEmpty {
+    note: ?String
+}
+
+struct NumericEdge {
+    min_i: int
+    zero_u: uint
+    max_u: uint
+    neg_f: f32
+}
+
+test "Byte-slice parsing APIs and buffer mutation safety" {
+    let buf = ByteBuffer.new()
+    buf.write("name,age\nAda,36\nBob,41\n")
+
+    let rows = csv.parse_bytes(buf.view()) ! { assert(false) return }
+    let maps = csv.parse_maps_bytes(buf.view()) ! { assert(false) return }
+
+    // Mutate the original ByteBuffer to verify returned strings are completely isolated
+    buf.clear()
+    buf.write("XXXXXXXXXXXXXXX")
+
+    assert(rows == .{ .{ "name", "age" }, .{ "Ada", "36" }, .{ "Bob", "41" } })
+    assert(maps.length == 2)
+    assert((maps[0].get("name") !? "") == "Ada")
+    assert((maps[1].get("age") !? "") == "41")
+
+    // Stack byte array works directly as local &[u8]
+    let stack: [u8 x 14] = { 'x', ',', 'y', ',', 'l', 'a', 'b', 'e', 'l', '\n', '3', ',', '4', ',' }
+    let slice: local &[u8] = &stack
+    let pts = csv.decode_bytes_to[Point](slice) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(pts.length == 1 && pts[0].x == 3 && pts[0].y == 4 && pts[0].label == "")
+}
+
+test "Reader zero-copy field_bytes, field_into, and typed field_as[T]" {
+    let text = "42,-7,3.5,true,\"say \"\"hi\"\"\",high,,\"a\"x\n"
+    let reader = csv.Reader.from_string(text)
+    assert(reader.next_row() !? false)
+    assert(reader.field_count == 8)
+
+    // field_bytes on plain, escaped, and built spans
+    let b0 = reader.field_bytes(0) ?! { assert(false) return }
+    assert(b0.equals("42"))
+    let b4 = reader.field_bytes(4) ?! { assert(false) return }
+    assert(b4.equals("say \"hi\""))
+    let b7 = reader.field_bytes(7) ?! { assert(false) return }
+    assert(b7.equals("ax"))
+    assert(!isset(reader.field_bytes(8)))
+
+    // field_into reuses one ByteBuffer cleanly across all span kinds
+    let scratch = ByteBuffer.new()
+    assert(reader.field_into(0, scratch) && scratch == "42")
+    assert(reader.field_into(4, scratch) && scratch == "say \"hi\"")
+    assert(reader.field_into(7, scratch) && scratch == "ax")
+    assert(!reader.field_into(8, scratch) && scratch.length == 0)
+
+    // field_as[T] parses directly from bytes without intermediate Strings
+    assert((reader.field_as[uint](0) !? 0) == 42)
+    assert((reader.field_as[i16](1) !? 0) == -7)
+    assert((reader.field_as[f64](2) !? 0.0) == 3.5)
+    assert((reader.field_as[bool](3) !? false))
+    assert((reader.field_as[String](4) !? "") == "say \"hi\"")
+    assert((reader.field_as[Priority](5) !? Priority.low) == Priority.high)
+    let opt = reader.field_as[?int](6) ! { assert(false) return }
+    assert(!isset(opt))
+
+    // Out-of-bounds index throws .fields
+    let oob = false
+    reader.field_as[int](99) ! {
+        assert(E is .fields)
+        oob = true
+    }
+    assert(oob)
+
+    // Type mismatch throws .type
+    let bad_type = false
+    reader.field_as[int](4) ! {
+        assert(E is .type)
+        bad_type = true
+    }
+    assert(bad_type)
+}
+
+test "Reader column helpers, set_header, and next_map_into" {
+    let reader = csv.Reader.from_string("Ada,36,core\nBob,41\n")
+    // Without header: has_column is false
+    assert(!(reader.has_column("name") !? true))
+
+    // Supply header manually for headerless input
+    let r2 = csv.Reader.from_string("Ada,36,core\nBob,41\n")
+    r2.set_header(.{ "name", "age", "team" })
+    assert(r2.has_column("name") !? false)
+    assert(!(r2.has_column("missing") !? true))
+
+    assert(r2.next_row() !? false)
+    assert(((r2.field_by_name("name") !? null) ?? "") == "Ada")
+    let age_bytes = (r2.field_bytes_by_name("age") !? null) ?! { assert(false) return }
+    assert(age_bytes.equals("36"))
+    assert((r2.field_as_by_name[uint]("age") !? 0) == 36)
+
+    assert(r2.next_row() !? false)
+    // Short row: field_by_name returns null, field_as_by_name throws .fields
+    let missing_team = r2.field_by_name("team") ! { assert(false) return }
+    assert(!isset(missing_team))
+    let short_err = false
+    r2.field_as_by_name[String]("team") ! {
+        assert(E is .fields)
+        short_err = true
+    }
+    assert(short_err)
+
+    // next_map_into reuses one Map across rows and clears on EOF
+    let r3 = csv.Reader.from_string("k,v,v\n1,first,second\n2\n", csv.Options { header: true })
+    let map = Map[String]{}
+    map.set("stale", "yes")
+    assert(r3.next_map_into(map) !? false)
+    assert(!map.has("stale"))
+    assert((map.get("k") !? "") == "1")
+    assert((map.get("v") !? "") == "first")
+    assert(r3.next_map_into(map) !? false)
+    assert(map.length == 1 && (map.get("k") !? "") == "2")
+    assert(!(r3.next_map_into(map) !? true))
+    assert(map.length == 0)
+}
+
+test "RowDecoder[T], positional decoding, and header-only validation" {
+    let text = "label,y,x\nalpha,20,10\nbeta,40,30\n"
+    let reader = csv.Reader.from_string(text, csv.Options { header: true })
+    let dec = reader.decoder[Point]() ! { assert(false) return }
+
+    let p1 = dec.next() ! { assert(false) return }
+    assert(isset(p1) && p1.x == 10 && p1.y == 20 && p1.label == "alpha")
+
+    // Also works with manual next_row() + decode_current()
+    assert(reader.next_row() !? false)
+    let p2 = dec.decode_current() ! { assert(false) return }
+    assert(p2.x == 30 && p2.y == 40 && p2.label == "beta")
+    let done = dec.next() ! { assert(false) return }
+    assert(!isset(done))
+
+    // Positional decoding for headerless CSVs
+    let headerless = "1,2,one\n3,4,two\n"
+    let pos_pts = csv.decode_positional[Point](headerless) ! { assert(false) return }
+    assert(pos_pts.length == 2 && pos_pts[0].x == 1 && pos_pts[1].label == "two")
+
+    let pos_bytes = csv.decode_bytes_positional[Point](headerless.view()) ! { assert(false) return }
+    assert(pos_bytes.length == 2 && pos_bytes[1].y == 4)
+
+    // Caller-supplied header names for headerless CSVs
+    let reordered = "one,2,1\ntwo,4,3\n"
+    let with_hdr = csv.decode_with_header[Point](reordered, .{ "label", "y", "x" }) ! { assert(false) return }
+    assert(with_hdr.length == 2 && with_hdr[0].x == 1 && with_hdr[0].label == "one" && with_hdr[1].y == 4)
+
+    let with_hdr_bytes = csv.decode_bytes_with_header[Point](reordered.view(), .{ "label", "y", "x" }) ! { assert(false) return }
+    assert(with_hdr_bytes.length == 2 && with_hdr_bytes[1].x == 3)
+
+    // Header-only CSV with missing required column now throws .header immediately
+    let missing_on_empty = false
+    csv.decode_to[Point]("x,label\n") ! {
+        assert(E is .header)
+        assert(E.message == "The header has no column 'y'")
+        missing_on_empty = true
+    }
+    assert(missing_on_empty)
+
+    // Header-only CSV with all required columns returns an empty array
+    let valid_empty = csv.decode_to[Point]("x,y,label\n") ! { assert(false) return }
+    assert(valid_empty.length == 0)
+}
+
+test "Enum fields: integer, signed custom values, and String-backed enums" {
+    // Decode by variant name, underlying integer, and underlying string value
+    let input = "id,title,priority,code,role,fallback,optional_role\n" +
+        "1,Fix bug,high,201,ADMIN, medium ,editor\n" +
+        "2,Docs,0,err,VIEWER,,\n" +
+        "3,Ship, 1 , -1 ,admin,high,VIEWER\n"
+
+    let tickets = csv.decode_to[Ticket](input) ! {
+        println(E.message + " at line " + E.line)
+        assert(false)
+        return
+    }
+    assert(tickets.length == 3)
+    assert(tickets[0].priority == Priority.high && tickets[0].code == StatusCode.created && tickets[0].role == Role.admin)
+    assert(tickets[0].fallback == Priority.medium && (tickets[0].optional_role ?? Role.viewer) == Role.editor)
+    assert(tickets[0].internal == 99)
+
+    assert(tickets[1].priority == Priority.low && tickets[1].code == StatusCode.err && tickets[1].role == Role.viewer)
+    assert(tickets[1].fallback == Priority.low && !isset(tickets[1].optional_role))
+
+    assert(tickets[2].priority == Priority.medium && tickets[2].code == StatusCode.err && tickets[2].role == Role.admin)
+    assert((tickets[2].optional_role ?? Role.admin) == Role.viewer)
+
+    // Encode and round-trip
+    let encoded = csv.encode_of(tickets, csv.Options { line_ending: "\n" })
+    assert(encoded == "id,title,priority,code,role,fallback,optional_role\n1,Fix bug,high,created,ADMIN,medium,EDITOR\n2,Docs,low,err,VIEWER,low,\n3,Ship,medium,err,ADMIN,high,VIEWER\n")
+    let back = csv.decode_to[Ticket](encoded) ! { assert(false) return }
+    assert(back.length == 3 && back[0].code == StatusCode.created && back[1].role == Role.viewer && !isset(back[1].optional_role))
+
+    // Invalid enum value throws .type
+    let invalid_enum = false
+    csv.decode_to[Ticket]("id,title,priority,code,role\n1,Bad,urgent,ok,ADMIN\n") ! {
+        assert(E is .type)
+        assert(E.line == 2)
+        invalid_enum = true
+    }
+    assert(invalid_enum)
+}
+
+test "Writer.open/close, write_map, encode_maps, write_objects" {
+    let path = temp_path("writer_open.csv")
+    let writer = csv.Writer.open(path, csv.Options { line_ending: "\n" }, 32) ! { assert(false) return }
+    writer.write_header_of[Point]() ! { assert(false) return }
+    writer.write_objects(Array[Point]{ Point { x: 1, y: 2, label: "a" }, Point { x: 3, y: 4, label: "b,c" } }) ! { assert(false) return }
+    writer.close() ! { assert(false) return }
+    // Calling close again is a no-op
+    writer.close() ! { assert(false) return }
+
+    let content = fs.read(path) ! { assert(false) return }
+    assert(content == "x,y,label\n1,2,a\n3,4,\"b,c\"\n")
+    fs.delete_file(path) _
+
+    // Map encoding and round-trip
+    let cols: Array[String] = .{ "name", "city", "note" }
+    let m1 = Map[String]{}
+    m1.set("name", "Ada")
+    m1.set("city", "London")
+    let m2 = Map[String]{}
+    m2.set("name", "Grace")
+    m2.set("note", "says \"hi\"")
+    let maps_text = csv.encode_maps(.{ m1, m2 }, cols, csv.Options { line_ending: "\n" })
+    assert(maps_text == "name,city,note\nAda,London,\nGrace,,\"says \"\"hi\"\"\"\n")
+
+    let parsed_maps = csv.parse_maps(maps_text) ! { assert(false) return }
+    assert(parsed_maps.length == 2 && (parsed_maps[1].get("note") !? "") == "says \"hi\"")
+}
+
+test "Writer field-by-field streaming, write_row_bytes, and encode_*_into" {
+    let out = TrickleWriter { step: 5 }
+    let writer = csv.Writer.new(out, csv.Options { line_ending: "\n", comment: '#' }, 16)
+
+    // Field-by-field row 1 (starts with comment char -> quoted)
+    writer.write_field("#tag") ! { assert(false) return }
+    writer.write_field_bytes("a,b".view()) ! { assert(false) return }
+    writer.end_row() ! { assert(false) return }
+
+    // Single empty field -> written as ""
+    writer.write_field("") ! { assert(false) return }
+    writer.end_row() ! { assert(false) return }
+
+    // Empty 0-field row -> "\n"
+    writer.end_row() ! { assert(false) return }
+
+    // write_row_bytes
+    let row_slices: [&[u8] x 3] = { "x".view(), "y\"z".view(), " ".view() }
+    let row_view: local &[&[u8]] = &row_slices
+    writer.write_row_bytes(row_view) ! { assert(false) return }
+    writer.flush() ! { assert(false) return }
+
+    assert(out.out.to_string() == "\"#tag\",\"a,b\"\n\"\"\n\nx,\"y\"\"z\",\" \"\n")
+
+    // encode_into, encode_of_into, encode_maps_into (both direct ByteBuffer and buffered io.Writer)
+    let bb = ByteBuffer.new()
+    let n1 = csv.encode_into(.{ .{ "a", "b" }, .{ "1", "2" } }, bb, csv.Options { line_ending: "\n" }) ! { assert(false) return }
+    assert(n1 == 8 && bb.to_string() == "a,b\n1,2\n")
+
+    let tw = TrickleWriter { step: 3 }
+    let n2 = csv.encode_of_into(Array[Point]{ Point { x: 5, y: 6, label: "ok" } }, tw, csv.Options { line_ending: "\n" }) ! { assert(false) return }
+    assert(n2 == tw.out.length && tw.out.to_string() == "x,y,label\n5,6,ok\n")
+
+    let tw2 = TrickleWriter { step: 4 }
+    let m = Map[String]{}
+    m.set("k", "v")
+    let n3 = csv.encode_maps_into(.{ m }, .{ "k" }, tw2, csv.Options { line_ending: "\n" }) ! { assert(false) return }
+    assert(n3 == tw2.out.length && tw2.out.to_string() == "k\nv\n")
+}
+
+test "Writer.write_object edge cases: quote_all, dash delimiter, single empty field" {
+    let edges = Array[NumericEdge]{
+        NumericEdge { min_i: int.$min, zero_u: 0, max_u: uint.$max, neg_f: -0.5 }
+    }
+    // quote_all exercises stack decimal formatter
+    let quoted = csv.encode_of(edges, csv.Options { quote_all: true, line_ending: "\n" })
+    let back_q = csv.decode_to[NumericEdge](quoted) ! { assert(false) return }
+    assert(back_q[0].min_i == int.$min && back_q[0].zero_u == 0 && back_q[0].max_u == uint.$max && back_q[0].neg_f == -0.5.to(f32))
+
+    // Delimiter '-' forces quoting negative numbers
+    let dashed = csv.encode_of(edges, csv.Options { delimiter: '-', line_ending: "\n" })
+    let back_d = csv.decode_to[NumericEdge](dashed, csv.Options { delimiter: '-' }) ! { assert(false) return }
+    assert(back_d[0].min_i == int.$min && back_d[0].neg_f == -0.5.to(f32))
+
+    // Single-field object whose only field is null writes "" so it round-trips as 1 row
+    let singles = Array[SingleEmpty]{ SingleEmpty { note: null }, SingleEmpty { note: "hi" } }
+    let single_csv = csv.encode_of(singles, csv.Options { line_ending: "\n" })
+    assert(single_csv == "note\n\"\"\nhi\n")
+    let back_s = csv.decode_to[SingleEmpty](single_csv) ! { assert(false) return }
+    assert(back_s.length == 2 && !isset(back_s[0].note) && (back_s[1].note ?? "") == "hi")
+}

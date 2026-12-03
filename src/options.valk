@@ -12,11 +12,21 @@
 + class Options {
     /// The byte between fields: `,` by default, `;` or `\t` for other dialects.
     + delimiter: u8 (',')
-    /// The byte that quotes a field. Inside a quoted field it is written twice.
+    /// The byte that quotes a field. Inside a quoted field it is written twice unless `escape`
+    /// is set.
     + quote: u8 ('"')
+    /// Whether quoting is enabled. Set to `false` for raw unquoted formats (such as raw TSV)
+    /// where literal quote bytes are treated as ordinary data.
+    + quoting: bool (true)
+    /// Optional escape byte (such as `'\\'` for MySQL/PostgreSQL CSV exports). `0` turns
+    /// backslash-style escaping off and uses RFC 4180 doubled quotes only.
+    + escape: u8 (0)
     /// Reading: whether the first row is the header. A `Reader` then keeps it in `header` instead
     /// of returning it, and can hand out rows by column name.
     + header: bool (false)
+    /// Reading: number of raw physical lines to skip at the start of the input (after any UTF-8
+    /// BOM and before the header or first data row), useful for report preambles.
+    + skip_rows: uint (0)
     /// Reading: removes spaces and tabs around unquoted fields, and allows them around quoted
     /// fields.
     + trim: bool (false)
@@ -28,8 +38,17 @@
     /// Reading: every row must have as many fields as the first row, and quotes must follow
     /// RFC 4180 exactly.
     + strict: bool (false)
-    /// Writing: the text after every row. RFC 4180 asks for `\r\n`; `\n` is the other common
-    /// choice.
+    /// Reading: maximum bytes allowed for a single row (16 MiB by default; `0` for unlimited).
+    /// Prevents unbounded memory growth on untrusted input with unclosed quotes or missing newlines.
+    + max_row_size: uint (16 * 1024 * 1024)
+    /// Reading: maximum number of fields allowed in a single row (`100_000` by default; `0` for
+    /// unlimited).
+    + max_fields: uint (100000)
+    /// Reading: maximum number of data rows to read (`1_000_000` by default; `0` for unlimited).
+    /// With `header: true`, the header row does not count toward this limit.
+    + max_rows: uint (1000000)
+    /// Writing: the text after every row. Must be `"\r\n"`, `"\n"`, or `"\r"`. RFC 4180 asks for
+    /// `"\r\n"`; `"\n"` is the other common choice.
     + line_ending: String ("\r\n")
     /// Writing: quotes every field, not only the ones that need it.
     + quote_all: bool (false)
@@ -43,14 +62,26 @@ fn check_options(options: Options) {
     let delimiter = options.delimiter
     let quote = options.quote
     let comment = options.comment
-    if delimiter == quote : panic("CSV options: the delimiter and the quote are the same byte")
+    let escape = options.escape
     if delimiter == '\r' || delimiter == '\n' : panic("CSV options: the delimiter cannot be a line break")
-    if quote == '\r' || quote == '\n' : panic("CSV options: the quote cannot be a line break")
+    if options.quoting {
+        if delimiter == quote : panic("CSV options: the delimiter and the quote are the same byte")
+        if quote == '\r' || quote == '\n' : panic("CSV options: the quote cannot be a line break")
+    } else if options.quote_all {
+        panic("CSV options: quote_all cannot be true when quoting is false")
+    }
     if comment != 0 {
-        if comment == delimiter || comment == quote : panic("CSV options: the comment byte is also the delimiter or the quote")
+        if comment == delimiter || (options.quoting && comment == quote) : panic("CSV options: the comment byte is also the delimiter or the quote")
         if comment == '\r' || comment == '\n' : panic("CSV options: the comment byte cannot be a line break")
     }
-    if options.line_ending.length == 0 : panic("CSV options: the line ending is empty")
+    if escape != 0 {
+        if escape == '\r' || escape == '\n' : panic("CSV options: the escape byte cannot be a line break")
+        if escape == delimiter : panic("CSV options: the escape byte cannot be the delimiter")
+        if comment != 0 && escape == comment : panic("CSV options: the escape byte cannot be the comment byte")
+    }
+    let le = options.line_ending
+    if le.length == 0 : panic("CSV options: the line ending is empty")
+    if le != "\r\n" && le != "\n" && le != "\r" : panic("CSV options: the line ending must be \"\\r\\n\", \"\\n\", or \"\\r\"")
 }
 
 // Spaces and tabs, which `trim` removes, unless the byte is the delimiter
