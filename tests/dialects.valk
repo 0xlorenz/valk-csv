@@ -7,7 +7,7 @@ test "Quoting disabled: raw TSV and literal quotes" {
     // Strict mode with quoting: false still checks field counts without complaining about quotes
     let strict_raw = csv.Options { delimiter: ',', quoting: false, strict: true }
     assert(reads_as("a\"b,c\n\"d,e\"\n", .{ .{ "a\"b", "c" }, .{ "\"d", "e\"" } }, strict_raw))
-    let bad = error_of("a,b\n1,2,3\n", strict_raw) ?! { assert(false) return }
+    let bad = error_of("a,b\n1,2,3\n", strict_raw) ?? { assert(false) return }
     assert(bad.code == "fields")
 
     // Writing with quoting: false never adds quotes
@@ -30,7 +30,7 @@ test "Escape character inside quoted and unquoted fields" {
     assert(reads_as("  a\\  , b\\\\  \n", .{ .{ "a ", "b\\" } }, esc_trim))
 
     // Unclosed quoted field ending with a dangling escape byte is a syntax error
-    let dangling = error_of("\"abc\\", esc) ?! { assert(false) return }
+    let dangling = error_of("\"abc\\", esc) ?? { assert(false) return }
     assert(dangling.code == "syntax")
 
     // Round-trip writing and reading with escape: '\\' (quoting enabled)
@@ -59,9 +59,9 @@ test "skip_rows skips preamble lines before header and data" {
     let hdr = reader.header() ! { assert(false) return }
     assert(hdr == .{ "name", "age" })
     let r1 = reader.next_map() ! { assert(false) return }
-    assert(isset(r1) && (r1.get("name") !? "") == "Ada" && reader.line == 4)
+    assert(isset(r1) && (r1.get("name") ! "") == "Ada" && reader.line == 4)
     let r2 = reader.next_map() ! { assert(false) return }
-    assert(isset(r2) && (r2.get("name") !? "") == "Bob" && reader.line == 5)
+    assert(isset(r2) && (r2.get("name") ! "") == "Bob" && reader.line == 5)
     let done = reader.next_map() ! { assert(false) return }
     assert(!isset(done))
 

@@ -915,7 +915,6 @@ use valk.mem
     // that came in, 0 at the end of the input. A new chunk keeps the row being read (or the
     // unread bytes) in front, and grows with it so a long row is not copied again and again.
     fn read_more() uint !Error {
-        @unsafe
         let source = this.source
         if this.exhausted || !isset(source) : return 0
         if this.end == this.data.length {
@@ -923,7 +922,7 @@ use valk.mem
             let kept = this.end - keep_from
             let max_row = this.options.max_row_size
             if this.in_row && max_row > 0 {
-                let hard_max = max_row.checked_add(2) !? max_row
+                let hard_max = max_row.checked_add(2) ! max_row
                 if kept > hard_max {
                     let line = this.line
                     this.reset_row_state()
@@ -937,7 +936,7 @@ use valk.mem
                 throw .limit("Row buffer size overflow", line, 1)
             }
             let chunk = String.alloc(new_cap)
-            if kept > 0 : mem.copy_bytes(this.data.data.@offset(keep_from), chunk.data, kept)
+            if kept > 0 : @unsafe : mem.copy_bytes(this.data.data.@offset(keep_from), chunk.data, kept)
             this.row_start = 0
             this.at -= keep_from
             this.end = kept
@@ -945,7 +944,7 @@ use valk.mem
             this.field_start = this.field_start >= keep_from ? this.field_start - keep_from : 0
             this.data = chunk
         }
-        let room = [u8]{ owner: this.data.owner, data: @ref(@ptrv(this.data.data, u8, this.end)), length: this.data.length - this.end }
+        let room = { @unsafe : <- [u8]{ owner: this.data.owner, data: @ref(@ptrv(this.data.data, u8, this.end)), length: this.data.length - this.end } }
         let count = source.read(room) ! {
             // A source that was closed has nothing more to give, as for `io.read_all`
             if E is .closed {

@@ -222,7 +222,7 @@ value FLUSH_SIZE (65536)
         let buffer = this.buffer
         let options = this.options
         let bom_first = this.ensure_started()
-        if fields.length == 1 && (fields.get(0) !? "").length == 0 && options.quoting {
+        if fields.length == 1 && (fields.get(0) ! "").length == 0 && options.quoting {
             // Unquoted it would be an empty line, which a reader skips
             buffer.write_byte(options.quote)
             buffer.write_byte(options.quote)
@@ -257,13 +257,13 @@ value FLUSH_SIZE (65536)
         let buffer = this.buffer
         let options = this.options
         let bom_first = this.ensure_started()
-        if columns.length == 1 && (row.get(columns[0]) !? "").length == 0 && options.quoting {
+        if columns.length == 1 && (row.get(columns[0]) ! "").length == 0 && options.quoting {
             buffer.write_byte(options.quote)
             buffer.write_byte(options.quote)
         } else {
             each columns as col, index {
                 if index > 0 : buffer.write_byte(options.delimiter)
-                let val = row.get(col) !? ""
+                let val = row.get(col) ! ""
                 this.put_field_bytes(val.view(), index == 0, bom_first && index == 0)
             }
         }

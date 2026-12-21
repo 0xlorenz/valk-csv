@@ -54,8 +54,8 @@ test "Byte-slice parsing APIs and buffer mutation safety" {
 
     assert(rows == .{ .{ "name", "age" }, .{ "Ada", "36" }, .{ "Bob", "41" } })
     assert(maps.length == 2)
-    assert((maps[0].get("name") !? "") == "Ada")
-    assert((maps[1].get("age") !? "") == "41")
+    assert((maps[0].get("name") ! "") == "Ada")
+    assert((maps[1].get("age") ! "") == "41")
 
     // Stack byte array works directly as local &[u8]
     let stack: [u8 x 14] = { 'x', ',', 'y', ',', 'l', 'a', 'b', 'e', 'l', '\n', '3', ',', '4', ',' }
@@ -71,15 +71,15 @@ test "Byte-slice parsing APIs and buffer mutation safety" {
 test "Reader zero-copy field_bytes, field_into, and typed field_as[T]" {
     let text = "42,-7,3.5,true,\"say \"\"hi\"\"\",high,,\"a\"x\n"
     let reader = csv.Reader.from_string(text)
-    assert(reader.next_row() !? false)
+    assert(reader.next_row() ! false)
     assert(reader.field_count == 8)
 
     // field_bytes on plain, escaped, and built spans
-    let b0 = reader.field_bytes(0) ?! { assert(false) return }
+    let b0 = reader.field_bytes(0) ?? { assert(false) return }
     assert(b0.equals("42"))
-    let b4 = reader.field_bytes(4) ?! { assert(false) return }
+    let b4 = reader.field_bytes(4) ?? { assert(false) return }
     assert(b4.equals("say \"hi\""))
-    let b7 = reader.field_bytes(7) ?! { assert(false) return }
+    let b7 = reader.field_bytes(7) ?? { assert(false) return }
     assert(b7.equals("ax"))
     assert(!isset(reader.field_bytes(8)))
 
@@ -91,12 +91,12 @@ test "Reader zero-copy field_bytes, field_into, and typed field_as[T]" {
     assert(!reader.field_into(8, scratch) && scratch.length == 0)
 
     // field_as[T] parses directly from bytes without intermediate Strings
-    assert((reader.field_as[uint](0) !? 0) == 42)
-    assert((reader.field_as[i16](1) !? 0) == -7)
-    assert((reader.field_as[f64](2) !? 0.0) == 3.5)
-    assert((reader.field_as[bool](3) !? false))
-    assert((reader.field_as[String](4) !? "") == "say \"hi\"")
-    assert((reader.field_as[Priority](5) !? Priority.low) == Priority.high)
+    assert((reader.field_as[uint](0) ! 0) == 42)
+    assert((reader.field_as[i16](1) ! 0) == -7)
+    assert((reader.field_as[f64](2) ! 0.0) == 3.5)
+    assert((reader.field_as[bool](3) ! false))
+    assert((reader.field_as[String](4) ! "") == "say \"hi\"")
+    assert((reader.field_as[Priority](5) ! Priority.low) == Priority.high)
     let opt = reader.field_as[?int](6) ! { assert(false) return }
     assert(!isset(opt))
 
@@ -120,21 +120,21 @@ test "Reader zero-copy field_bytes, field_into, and typed field_as[T]" {
 test "Reader column helpers, set_header, and next_map_into" {
     let reader = csv.Reader.from_string("Ada,36,core\nBob,41\n")
     // Without header: has_column is false
-    assert(!(reader.has_column("name") !? true))
+    assert(!(reader.has_column("name") ! true))
 
     // Supply header manually for headerless input
     let r2 = csv.Reader.from_string("Ada,36,core\nBob,41\n")
     r2.set_header(.{ "name", "age", "team" })
-    assert(r2.has_column("name") !? false)
-    assert(!(r2.has_column("missing") !? true))
+    assert(r2.has_column("name") ! false)
+    assert(!(r2.has_column("missing") ! true))
 
-    assert(r2.next_row() !? false)
-    assert(((r2.field_by_name("name") !? null) ?? "") == "Ada")
-    let age_bytes = (r2.field_bytes_by_name("age") !? null) ?! { assert(false) return }
+    assert(r2.next_row() ! false)
+    assert(((r2.field_by_name("name") ! null) ?? "") == "Ada")
+    let age_bytes = (r2.field_bytes_by_name("age") ! null) ?? { assert(false) return }
     assert(age_bytes.equals("36"))
-    assert((r2.field_as_by_name[uint]("age") !? 0) == 36)
+    assert((r2.field_as_by_name[uint]("age") ! 0) == 36)
 
-    assert(r2.next_row() !? false)
+    assert(r2.next_row() ! false)
     // Short row: field_by_name returns null, field_as_by_name throws .fields
     let missing_team = r2.field_by_name("team") ! { assert(false) return }
     assert(!isset(missing_team))
@@ -149,13 +149,13 @@ test "Reader column helpers, set_header, and next_map_into" {
     let r3 = csv.Reader.from_string("k,v,v\n1,first,second\n2\n", csv.Options { header: true })
     let map = Map[String]{}
     map.set("stale", "yes")
-    assert(r3.next_map_into(map) !? false)
+    assert(r3.next_map_into(map) ! false)
     assert(!map.has("stale"))
-    assert((map.get("k") !? "") == "1")
-    assert((map.get("v") !? "") == "first")
-    assert(r3.next_map_into(map) !? false)
-    assert(map.length == 1 && (map.get("k") !? "") == "2")
-    assert(!(r3.next_map_into(map) !? true))
+    assert((map.get("k") ! "") == "1")
+    assert((map.get("v") ! "") == "first")
+    assert(r3.next_map_into(map) ! false)
+    assert(map.length == 1 && (map.get("k") ! "") == "2")
+    assert(!(r3.next_map_into(map) ! true))
     assert(map.length == 0)
 }
 
@@ -168,7 +168,7 @@ test "RowDecoder[T], positional decoding, and header-only validation" {
     assert(isset(p1) && p1.x == 10 && p1.y == 20 && p1.label == "alpha")
 
     // Also works with manual next_row() + decode_current()
-    assert(reader.next_row() !? false)
+    assert(reader.next_row() ! false)
     let p2 = dec.decode_current() ! { assert(false) return }
     assert(p2.x == 30 && p2.y == 40 && p2.label == "beta")
     let done = dec.next() ! { assert(false) return }
@@ -268,7 +268,7 @@ test "Writer.open/close, write_map, encode_maps, write_objects" {
     assert(maps_text == "name,city,note\nAda,London,\nGrace,,\"says \"\"hi\"\"\"\n")
 
     let parsed_maps = csv.parse_maps(maps_text) ! { assert(false) return }
-    assert(parsed_maps.length == 2 && (parsed_maps[1].get("note") !? "") == "says \"hi\"")
+    assert(parsed_maps.length == 2 && (parsed_maps[1].get("note") ! "") == "says \"hi\"")
 }
 
 test "Writer field-by-field streaming, write_row_bytes, and encode_*_into" {

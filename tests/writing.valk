@@ -133,7 +133,7 @@ fn tricky_rows(dice: Dice, count: uint, width: uint) Array[Array[String]] {
             let length = dice.next(6)
             let i: uint = 0
             while i < length {
-                field.write(pieces.get(dice.next(pieces.length)) !? "")
+                field.write(pieces.get(dice.next(pieces.length)) ! "")
                 i++
             }
             row.append(field.to_string())

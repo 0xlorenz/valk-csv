@@ -36,17 +36,16 @@
         #error "Skipped CSV property has no default value"
         #end
         #else
-        indices.append(<{
-            if !has_header : return -1
+        indices.append({
+            if !has_header : <- -1
             let col_name = prop.$tag("csv", prop.name)
-            let idx = reader.columns.get(col_name) ! {
-                #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-                return -1
-                #else
-                throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
-                #end
-            }
-            return idx.to(int)
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+            let maybe_idx: ?uint = reader.columns.get(col_name) ! null
+            <- isset(maybe_idx) ? maybe_idx.to(int) : -1
+            #else
+            let idx = reader.columns.get(col_name) ! throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+            <- idx.to(int)
+            #end
         })
         #end
         #end
@@ -93,10 +92,10 @@
         let count = reader.field_count
         return T {
             #loop properties T as prop
-            prop: <{
+            prop: {
                 #if prop.$tag("csv") == "-"
                 #if prop.$has_default_value
-                return prop.$default_value
+                <- prop.$default_value
                 #else
                 #error "Skipped CSV property has no default value"
                 #end
@@ -105,7 +104,7 @@
                 slot++
                 if col_idx < 0 {
                     #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-                    return prop.$default_value
+                    <- prop.$default_value
                     #else
                     let col_name = prop.$tag("csv", prop.name)
                     throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
@@ -114,15 +113,15 @@
                 let index = col_idx.to(uint)
                 if index >= count {
                     #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-                    return prop.$default_value
+                    <- prop.$default_value
                     #else
-                    return parse_empty_field[prop](prop.$tag("csv", prop.name), reader, index) !>
+                    <- parse_empty_field[prop](prop.$tag("csv", prop.name), reader, index) !>
                     #end
                 }
                 #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-                if reader.make_field_bytes(index).length == 0 : return prop.$default_value
+                if reader.make_field_bytes(index).length == 0 : <- prop.$default_value
                 #end
-                return parse_field_bytes[prop](reader, index, prop.$tag("csv", prop.name)) !>
+                <- parse_field_bytes[prop](reader, index, prop.$tag("csv", prop.name)) !>
                 #end
             }
             #end
@@ -161,33 +160,33 @@ fn decode_current_row[T](reader: Reader) T !Error {
     let count = reader.field_count
     return T {
         #loop properties T as prop
-        prop: <{
+        prop: {
             #if prop.$tag("csv") == "-"
             #if prop.$has_default_value
-            return prop.$default_value
+            <- prop.$default_value
             #else
             #error "Skipped CSV property has no default value"
             #end
             #else
             let col_name = prop.$tag("csv", prop.name)
-            let index = reader.columns.get(col_name) ! {
-                #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-                return prop.$default_value
-                #else
-                throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
-                #end
-            }
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+            let maybe_idx: ?uint = reader.columns.get(col_name) ! null
+            if !isset(maybe_idx) : <- prop.$default_value
+            let index = maybe_idx
+            #else
+            let index = reader.columns.get(col_name) ! throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+            #end
             if index >= count {
                 #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-                return prop.$default_value
+                <- prop.$default_value
                 #else
-                return parse_empty_field[prop](col_name, reader, index) !>
+                <- parse_empty_field[prop](col_name, reader, index) !>
                 #end
             }
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-            if reader.make_field_bytes(index).length == 0 : return prop.$default_value
+            if reader.make_field_bytes(index).length == 0 : <- prop.$default_value
             #end
-            return parse_field_bytes[prop](reader, index, col_name) !>
+            <- parse_field_bytes[prop](reader, index, col_name) !>
             #end
         }
         #end

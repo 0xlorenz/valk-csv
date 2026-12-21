@@ -11,9 +11,9 @@ test "Rows by column name" {
         assert(false)
         return
     }
-    assert((first.get("name") !? "") == "ada")
-    assert((first.get("email") !? "") == "ada@example.com")
-    assert((first.get("age") !? "") == "36")
+    assert((first.get("name") ! "") == "ada")
+    assert((first.get("email") ! "") == "ada@example.com")
+    assert((first.get("age") ! "") == "36")
     assert(reader.line == 2)
 
     let second = reader.next_map() ! { assert(false) return }
@@ -21,7 +21,7 @@ test "Rows by column name" {
         assert(false)
         return
     }
-    assert(second.has("email") && (second.get("email") !? "x") == "")
+    assert(second.has("email") && (second.get("email") ! "x") == "")
 
     // A short row leaves its missing columns out
     let third = reader.next_map() ! { assert(false) return }
@@ -99,9 +99,9 @@ test "Parsing into maps" {
     }
     assert(maps.length == 2)
     // The BOM is not part of the first name
-    assert((maps[0].get("city") !? "") == "Paris")
-    assert((maps[1].get("city") !? "") == "Rio, de Janeiro")
-    assert((maps[1].get("country") !? "") == "Brazil")
+    assert((maps[0].get("city") ! "") == "Paris")
+    assert((maps[1].get("city") ! "") == "Rio, de Janeiro")
+    assert((maps[1].get("country") ! "") == "Brazil")
 }
 
 test "Reading a file" {
@@ -126,8 +126,8 @@ test "Reading a file" {
             break
         }
         if !isset(row) : break
-        if (row.get("name") !? "") != "person " + count : all_match = false
-        if (row.get("note") !? "") != "a note\r\nover \"two\" lines" : all_match = false
+        if (row.get("name") ! "") != "person " + count : all_match = false
+        if (row.get("note") ! "") != "a note\r\nover \"two\" lines" : all_match = false
         count++
     }
     assert(all_match)

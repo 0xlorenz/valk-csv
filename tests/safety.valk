@@ -159,13 +159,13 @@ test "DoS limit: max_row_size" {
     assert(reads_as("1234567890\r\nabcdefghij\n", .{ .{ "1234567890" }, .{ "abcdefghij" } }, opts))
 
     // Exceeding by 1 byte throws .limit in both whole and trickled reads
-    let e = error_of("12345678901\n", opts) ?! { assert(false) return }
+    let e = error_of("12345678901\n", opts) ?? { assert(false) return }
     assert(e.code == "limit")
     assert(e.line == 1)
     assert(e.message.contains("10 bytes"))
 
     // Unclosed quote exceeding max_row_size stops with .limit instead of growing unboundedly
-    let unclosed = error_of("\"123456789012345", opts) ?! { assert(false) return }
+    let unclosed = error_of("\"123456789012345", opts) ?? { assert(false) return }
     assert(unclosed.code == "limit")
     assert(unclosed.line == 1)
 
@@ -182,7 +182,7 @@ test "DoS limit: max_fields" {
     let opts = csv.Options { max_fields: 3 }
     assert(reads_as("a,b,c\n1,2,3\n", .{ .{ "a", "b", "c" }, .{ "1", "2", "3" } }, opts))
 
-    let e = error_of("a,b,c,d\n", opts) ?! { assert(false) return }
+    let e = error_of("a,b,c,d\n", opts) ?? { assert(false) return }
     assert(e.code == "limit")
     assert(e.line == 1)
     assert(e.column == 7)
@@ -198,7 +198,7 @@ test "DoS limit: max_rows" {
     assert(reads_as("a,b\n1,2\n\n# trailing comment\n", .{ .{ "a", "b" }, .{ "1", "2" } }, opts))
 
     // 3rd row triggers .limit pointing at line 3
-    let e = error_of("a,b\n1,2\n3,4\n", opts) ?! { assert(false) return }
+    let e = error_of("a,b\n1,2\n3,4\n", opts) ?? { assert(false) return }
     assert(e.code == "limit")
     assert(e.line == 3)
     assert(e.column == 1)
