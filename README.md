@@ -217,3 +217,7 @@ csv.parse(text, csv.Options { strict: true }) ! {
 `make test` runs the suite, `make example` runs the example, `make lint` checks the sources and
 `make docs` regenerates the API documentation. `python3 tests/crosscheck.py` regenerates
 `tests/python-samples.valk`, the samples read and written by Python's `csv` module.
+
+## License
+
+[MIT](LICENSE).
