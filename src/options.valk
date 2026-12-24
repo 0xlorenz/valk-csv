@@ -1,3 +1,20 @@
+/// Controls when `Writer` wraps fields in quotes.
+///
+/// - `minimal` (default): quotes only fields that need it (containing the delimiter, quote,
+///   active escape, line breaks, leading/trailing spaces or tabs, a leading comment byte in the
+///   first column, a leading UTF-8 BOM at the start of the output, or a single empty field row).
+/// - `always`: quotes every field.
+/// - `non_numeric`: quotes every non-numeric field while leaving numbers unquoted when safe.
+///   Typed encoders (`encode_of`, `write_object`, `write_value`) use the field's static type;
+///   untyped string/byte writers inspect whether the field text is a clean decimal number.
+/// - `never`: never quotes fields (escaping special bytes only if `escape` is set).
++ enum QuoteStyle {
+    minimal
+    always
+    non_numeric
+    never
+}
+
 /// How CSV is read and written: the dialect.
 ///
 /// Every field has a default, so only what differs has to be named:
@@ -5,6 +22,9 @@
 /// ```valk
 /// let options = csv.Options { delimiter: ';', header: true }
 /// ```
+///
+/// Common presets are available as constructors: `Options.tsv()`, `Options.tsv_raw()`,
+/// `Options.excel()`, `Options.semicolon()`, and `Options.unix()`.
 ///
 /// The same options can be given to a `Reader` and a `Writer`, so a file is written the way it
 /// is read. Options that make no sense, such as a delimiter that is also the quote, panic when
@@ -24,6 +44,9 @@
     /// Reading: whether the first row is the header. A `Reader` then keeps it in `header` instead
     /// of returning it, and can hand out rows by column name.
     + header: bool (false)
+    /// Reading: match header column names ASCII case-insensitively (`Name`, `name`, `NAME`).
+    /// Original header casing is preserved in `header()` and `next_map()`.
+    + case_insensitive_headers: bool (false)
     /// Reading: number of raw physical lines to skip at the start of the input (after any UTF-8
     /// BOM and before the header or first data row), useful for report preambles.
     + skip_rows: uint (0)
@@ -50,11 +73,39 @@
     /// Writing: the text after every row. Must be `"\r\n"`, `"\n"`, or `"\r"`. RFC 4180 asks for
     /// `"\r\n"`; `"\n"` is the other common choice.
     + line_ending: String ("\r\n")
-    /// Writing: quotes every field, not only the ones that need it.
+    /// Writing: quotes every field, not only the ones that need it. Equivalent to
+    /// `quote_style: QuoteStyle.always`.
     + quote_all: bool (false)
+    /// Writing: quote policy (`minimal`, `always`, `non_numeric`, or `never`).
+    + quote_style: QuoteStyle (QuoteStyle.minimal)
     /// Writing: starts the output with a UTF-8 byte order mark, which Excel needs to read the
     /// text as UTF-8.
     + bom: bool (false)
+
+    /// Tab-separated values with standard quoting and `\n` line endings.
+    + static fn tsv(header: bool (false)) Options {
+        return Options { delimiter: '\t', line_ending: "\n", header: header }
+    }
+
+    /// Raw unquoted tab-separated values with `\n` line endings (`quoting: false`).
+    + static fn tsv_raw(header: bool (false)) Options {
+        return Options { delimiter: '\t', quoting: false, line_ending: "\n", header: header }
+    }
+
+    /// Microsoft Excel UTF-8 CSV dialect (comma-delimited, `\r\n` line endings, UTF-8 BOM).
+    + static fn excel(header: bool (false)) Options {
+        return Options { delimiter: ',', line_ending: "\r\n", bom: true, header: header }
+    }
+
+    /// Semicolon-delimited CSV dialect commonly used in European Excel exports.
+    + static fn semicolon(header: bool (false)) Options {
+        return Options { delimiter: ';', line_ending: "\r\n", header: header }
+    }
+
+    /// Standard comma-delimited CSV with Unix `\n` line endings.
+    + static fn unix(header: bool (false)) Options {
+        return Options { delimiter: ',', line_ending: "\n", header: header }
+    }
 }
 
 // Options that cannot work are a mistake in the program, not in the data
@@ -63,12 +114,19 @@ fn check_options(options: Options) {
     let quote = options.quote
     let comment = options.comment
     let escape = options.escape
+    let style = options.quote_style
     if delimiter == '\r' || delimiter == '\n' : panic("CSV options: the delimiter cannot be a line break")
     if options.quoting {
         if delimiter == quote : panic("CSV options: the delimiter and the quote are the same byte")
         if quote == '\r' || quote == '\n' : panic("CSV options: the quote cannot be a line break")
-    } else if options.quote_all {
-        panic("CSV options: quote_all cannot be true when quoting is false")
+        if options.quote_all && (style == QuoteStyle.non_numeric || style == QuoteStyle.never) {
+            panic("CSV options: quote_all conflicts with quote_style")
+        }
+    } else {
+        if options.quote_all : panic("CSV options: quote_all cannot be true when quoting is false")
+        if style == QuoteStyle.always || style == QuoteStyle.non_numeric {
+            panic("CSV options: quote_style requires quoting to be true")
+        }
     }
     if comment != 0 {
         if comment == delimiter || (options.quoting && comment == quote) : panic("CSV options: the comment byte is also the delimiter or the quote")
@@ -84,7 +142,74 @@ fn check_options(options: Options) {
     if le != "\r\n" && le != "\n" && le != "\r" : panic("CSV options: the line ending must be \"\\r\\n\", \"\\n\", or \"\\r\"")
 }
 
+// Whether writing is allowed to wrap fields in quotes
+fn writer_quotes_enabled(options: Options) bool $inline {
+    return options.quoting && options.quote_style != QuoteStyle.never
+}
+
+// Whether writing quotes every field unconditionally
+fn writer_quote_all(options: Options) bool $inline {
+    return options.quote_all || options.quote_style == QuoteStyle.always
+}
+
 // Spaces and tabs, which `trim` removes, unless the byte is the delimiter
 fn is_blank(ch: u8, delimiter: u8) bool $inline {
     return (ch == ' ' || ch == '\t') && ch != delimiter
+}
+
+// Lowercases ASCII letters only when needed; returns `s` untouched when already lowercase
+fn ascii_lower_if_needed(s: String) String {
+    let len = s.length
+    let i: uint = 0
+    while i < len {
+        let ch = s[i]
+        if ch >= 'A' && ch <= 'Z' {
+            let out = ByteBuffer.new(len)
+            if i > 0 : out.write(s.view(0, i))
+            while i < len {
+                let c = s[i]
+                out.write_byte((c >= 'A' && c <= 'Z') ? (c + 32) : c)
+                i++
+            }
+            return out.into_string()
+        }
+        i++
+    }
+    return s
+}
+
+// Checks whether `data` is a clean finite decimal number with no surrounding whitespace
+fn is_numeric_bytes(data: local &[u8]) bool {
+    let len = data.length
+    if len == 0 : return false
+    let i: uint = 0
+    if data[i] == '+' || data[i] == '-' {
+        i++
+        if i == len : return false
+    }
+    let int_digits: uint = 0
+    while i < len && data[i] >= '0' && data[i] <= '9' {
+        int_digits++
+        i++
+    }
+    let frac_digits: uint = 0
+    if i < len && data[i] == '.' {
+        i++
+        while i < len && data[i] >= '0' && data[i] <= '9' {
+            frac_digits++
+            i++
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 : return false
+    if i < len && (data[i] == 'e' || data[i] == 'E') {
+        i++
+        if i < len && (data[i] == '+' || data[i] == '-') : i++
+        let exp_digits: uint = 0
+        while i < len && data[i] >= '0' && data[i] <= '9' {
+            exp_digits++
+            i++
+        }
+        if exp_digits == 0 : return false
+    }
+    return i == len
 }

@@ -31,11 +31,18 @@ value FLUSH_SIZE (65536)
     flush_size: uint (FLUSH_SIZE)
     started: bool (false)
     written_bytes: uint (0)
+    /// Number of complete rows written since creation or the last `reset`.
+    ~ rows_written: uint (0)
     // State for streaming field-by-field writing (`write_field` / `write_field_bytes` / `end_row`)
     in_row: bool (false)
     row_fields: uint (0)
     row_start_pos: uint (0)
     row_bom_guard: bool (false)
+
+    /// Total bytes emitted since creation or the last `reset` (including buffered bytes not yet flushed).
+    + get bytes_written: uint {
+        return this.direct ? this.written_bytes : this.written_bytes + this.buffer.length
+    }
 
     /// Creates a writer that writes to `out`.
     ///
@@ -62,6 +69,46 @@ value FLUSH_SIZE (65536)
         let writer = Writer.new(stream, options, buffer_size)
         writer.file = stream
         return writer
+    }
+
+    /// Resets this writer to write to a new `io.Writer`, reusing its internal buffer when possible.
+    ///
+    /// Closes any file previously opened with `open` without flushing (call `flush` or `close`
+    /// first to commit pending rows). When `options` is `null`, the existing options are preserved.
+    + fn reset(out: io.Writer, options: ?Options (null)) {
+        let file = this.file
+        if isset(file) {
+            this.file = null
+            file.close() _
+        }
+        if isset(options) {
+            check_options(options)
+            this.options = options
+        }
+        match out {
+            ByteBuffer as buffer => {
+                this.out = out
+                this.buffer = buffer
+                this.direct = true
+            }
+            default => {
+                this.out = out
+                if this.direct {
+                    let init_cap = this.flush_size < 4096 ? this.flush_size : 4096
+                    this.buffer = ByteBuffer.new(init_cap)
+                    this.direct = false
+                } else {
+                    this.buffer.clear()
+                }
+            }
+        }
+        this.started = false
+        this.written_bytes = 0
+        this.rows_written = 0
+        this.in_row = false
+        this.row_fields = 0
+        this.row_start_pos = 0
+        this.row_bom_guard = false
     }
 
     /// Writes one row.
@@ -92,6 +139,11 @@ value FLUSH_SIZE (65536)
         if this.in_row : panic("CSV writer: finish the current row with end_row() before calling write_map()")
         this.put_map(row, columns)
         if !this.direct && this.buffer.length >= this.flush_size : this.flush() !>
+    }
+
+    /// Writes multiple map rows using `columns` for column order.
+    + fn write_maps(rows: Array[Map[String]], columns: Array[String]) !Error {
+        each rows as row : this.write_map(row, columns) !>
     }
 
     /// Writes the column names of the fields of `T` as a row: the header for `write_object`.
@@ -128,6 +180,7 @@ value FLUSH_SIZE (65536)
     /// Writes a single byte-slice field into the current streaming row without allocating a
     /// `String`. Call `end_row` after the last field of each row.
     + fn write_field_bytes(data: local &[u8]) !Error {
+        let before = this.buffer.length
         if !this.in_row {
             this.row_bom_guard = this.ensure_started()
             this.in_row = true
@@ -139,19 +192,44 @@ value FLUSH_SIZE (65536)
         let first = this.row_fields == 0
         this.put_field_bytes(data, first, first && this.row_bom_guard)
         this.row_fields++
-        if !this.direct && this.buffer.length >= this.flush_size && (this.row_fields > 1 || data.length > 0) {
+        if this.direct : this.written_bytes += this.buffer.length - before
+        if !this.direct && this.buffer.length >= this.flush_size && (this.row_fields > 1 || this.buffer.length > this.row_start_pos) {
             this.flush() !>
         }
     }
 
-    /// Finishes the current streaming row started with `write_field` / `write_field_bytes` and
-    /// writes the line ending.
+    /// Writes a single typed value (`String`, integer, float, `bool`, `enum`, or nullable) into
+    /// the current streaming row without intermediate string allocations. Respects
+    /// `QuoteStyle.non_numeric` based on the value's static type. Call `end_row` after the last
+    /// field of each row.
+    + fn write_value(value: $V) !Error {
+        let before = this.buffer.length
+        if !this.in_row {
+            this.row_bom_guard = this.ensure_started()
+            this.in_row = true
+            this.row_fields = 0
+            this.row_start_pos = this.buffer.length
+        } else {
+            this.buffer.write_byte(this.options.delimiter)
+        }
+        let first = this.row_fields == 0
+        write_field_value(this, value, first, first && this.row_bom_guard)
+        this.row_fields++
+        if this.direct : this.written_bytes += this.buffer.length - before
+        if !this.direct && this.buffer.length >= this.flush_size && (this.row_fields > 1 || this.buffer.length > this.row_start_pos) {
+            this.flush() !>
+        }
+    }
+
+    /// Finishes the current streaming row started with `write_field` / `write_field_bytes` /
+    /// `write_value` and writes the line ending.
     + fn end_row() !Error {
         let options = this.options
+        let before = this.buffer.length
         if !this.in_row {
             this.ensure_started()
         } else {
-            if this.row_fields == 1 && options.quoting && !options.quote_all && this.buffer.length == this.row_start_pos {
+            if this.row_fields == 1 && writer_quotes_enabled(options) && !writer_quote_all(options) && this.buffer.length == this.row_start_pos {
                 this.buffer.write_byte(options.quote)
                 this.buffer.write_byte(options.quote)
             }
@@ -160,6 +238,8 @@ value FLUSH_SIZE (65536)
             this.row_bom_guard = false
         }
         this.buffer.write(options.line_ending)
+        if this.direct : this.written_bytes += this.buffer.length - before
+        this.rows_written++
         if !this.direct && this.buffer.length >= this.flush_size : this.flush() !>
     }
 
@@ -221,8 +301,9 @@ value FLUSH_SIZE (65536)
     fn put_row(fields: Array[String]) {
         let buffer = this.buffer
         let options = this.options
+        let before = buffer.length
         let bom_first = this.ensure_started()
-        if fields.length == 1 && (fields.get(0) ! "").length == 0 && options.quoting {
+        if fields.length == 1 && (fields.get(0) ! "").length == 0 && writer_quotes_enabled(options) {
             // Unquoted it would be an empty line, which a reader skips
             buffer.write_byte(options.quote)
             buffer.write_byte(options.quote)
@@ -233,13 +314,16 @@ value FLUSH_SIZE (65536)
             }
         }
         buffer.write(options.line_ending)
+        if this.direct : this.written_bytes += buffer.length - before
+        this.rows_written++
     }
 
     fn put_row_bytes(fields: local &[&[u8]]) {
         let buffer = this.buffer
         let options = this.options
+        let before = buffer.length
         let bom_first = this.ensure_started()
-        if fields.length == 1 && fields[0].length == 0 && options.quoting {
+        if fields.length == 1 && fields[0].length == 0 && writer_quotes_enabled(options) {
             buffer.write_byte(options.quote)
             buffer.write_byte(options.quote)
         } else {
@@ -251,13 +335,16 @@ value FLUSH_SIZE (65536)
             }
         }
         buffer.write(options.line_ending)
+        if this.direct : this.written_bytes += buffer.length - before
+        this.rows_written++
     }
 
     fn put_map(row: Map[String], columns: Array[String]) {
         let buffer = this.buffer
         let options = this.options
+        let before = buffer.length
         let bom_first = this.ensure_started()
-        if columns.length == 1 && (row.get(columns[0]) ! "").length == 0 && options.quoting {
+        if columns.length == 1 && (row.get(columns[0]) ! "").length == 0 && writer_quotes_enabled(options) {
             buffer.write_byte(options.quote)
             buffer.write_byte(options.quote)
         } else {
@@ -268,6 +355,8 @@ value FLUSH_SIZE (65536)
             }
         }
         buffer.write(options.line_ending)
+        if this.direct : this.written_bytes += buffer.length - before
+        this.rows_written++
     }
 
     fn put_header_of[T]() {
@@ -278,12 +367,17 @@ value FLUSH_SIZE (65536)
         write_struct_row(this, item)
     }
 
-    fn put_field_bytes(data: local &[u8], first: bool, at_start: bool) {
+    fn put_field_bytes(data: local &[u8], first: bool, at_start: bool) $inline {
+        let is_num = (this.options.quote_style == QuoteStyle.non_numeric) && is_numeric_bytes(data)
+        this.put_field_bytes_typed(data, first, at_start, is_num)
+    }
+
+    fn put_field_bytes_typed(data: local &[u8], first: bool, at_start: bool, is_numeric: bool) {
         let buffer = this.buffer
         let options = this.options
         let length = data.length
 
-        if !options.quoting {
+        if !writer_quotes_enabled(options) {
             if length == 0 : return
             let esc = options.escape
             if esc == 0 {
@@ -312,7 +406,7 @@ value FLUSH_SIZE (65536)
         let quote = options.quote
         let esc = options.escape
         let has_escape = esc != 0 && esc != quote
-        let must_quote = options.quote_all
+        let must_quote = writer_quote_all(options) || (options.quote_style == QuoteStyle.non_numeric && !is_numeric)
         if !must_quote && length > 0 {
             let head = data[0]
             let tail = data[length - 1]
@@ -441,6 +535,44 @@ fn write_quoted_tail(buffer: ByteBuffer, data: local &[u8], from: uint, quote: u
     each rows as row : writer.write_map(row, columns) !>
     writer.flush() !>
     return writer.direct ? writer.buffer.length - before : writer.written_bytes
+}
+
+/// Writes `rows` directly to the file at `path` (creating or truncating it).
++ fn write_file(path: String, rows: Array[Array[String]], options: ?Options (null)) !Error {
+    let writer = Writer.open(path, options) !>
+    writer.write_rows(rows) ! {
+        writer.close() _
+        throw E
+    }
+    writer.close() !>
+}
+
+/// Writes objects of a class or struct (with a header row) directly to the file at `path`.
++ fn write_objects_file(path: String, items: Array[$T], options: ?Options (null)) !Error {
+    let writer = Writer.open(path, options) !>
+    writer.write_header_of[T]() ! {
+        writer.close() _
+        throw E
+    }
+    writer.write_objects(items) ! {
+        writer.close() _
+        throw E
+    }
+    writer.close() !>
+}
+
+/// Writes map rows (with `columns` as the header row) directly to the file at `path`.
++ fn write_maps_file(path: String, rows: Array[Map[String]], columns: Array[String], options: ?Options (null)) !Error {
+    let writer = Writer.open(path, options) !>
+    writer.write_row(columns) ! {
+        writer.close() _
+        throw E
+    }
+    writer.write_maps(rows, columns) ! {
+        writer.close() _
+        throw E
+    }
+    writer.close() !>
 }
 
 fn starts_with_bom_bytes(field: local &[u8]) bool $inline {

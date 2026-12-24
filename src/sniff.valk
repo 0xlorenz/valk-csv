@@ -1,0 +1,552 @@
+use valk.fs
+
+// Maximum complete rows analyzed by `sniff`
+value SNIFF_MAX_ROWS (40)
+// Maximum sample bytes analyzed by `sniff`
+value SNIFF_MAX_BYTES (16384)
+
+// Field type tags used for header-row detection
+value CELL_EMPTY (0)
+value CELL_NUMBER (1)
+value CELL_BOOL (2)
+value CELL_TEXT (3)
+
+struct SniffRow {
+    fields: uint
+    quoted: uint
+    bad_quotes: uint
+    unclosed: bool
+    ended_with_newline: bool
+}
+
+struct SniffScore {
+    valid: bool
+    modal_fields: uint
+    consistent_rows: uint
+    total_rows: uint
+    quoted_fields: uint
+    bad_quotes: uint
+    unclosed: bool
+}
+
+/// Detects the CSV dialect (`delimiter`, `quote`, `line_ending`, `header`, and `bom`) from a
+/// sample of CSV text or bytes.
+///
+/// Inspects up to 16 KiB / 40 rows without allocating per-field strings. Pass custom candidate
+/// `delimiters` (e.g. `",;\t|:"`) to override the default candidate set `",;\t|"`. Falls back
+/// cleanly to standard RFC 4180 defaults on empty or single-column input.
+///
+/// ```valk
+/// let opts = csv.sniff(sample)
+/// let rows = csv.parse(sample, opts) ! panic(E.message)
+/// ```
++ fn sniff(sample: local &[u8], delimiters: ?local &[u8] (null)) Options {
+    let opts = Options {}
+    if sample.length == 0 : return opts
+
+    let start: uint = 0
+    if sample.length >= 3 && sample[0] == 0xef && sample[1] == 0xbb && sample[2] == 0xbf {
+        opts.bom = true
+        start = 3
+    }
+    if start >= sample.length : return opts
+
+    let limit = sample.length - start
+    if limit > SNIFF_MAX_BYTES : limit = SNIFF_MAX_BYTES
+    let body = sample.view(start, limit)
+
+    let default_delims: [u8 x 4] = { ',', ';', '\t', '|' }
+    let cand_delims: local &[u8] = isset(delimiters) && delimiters.length > 0 ? delimiters : &default_delims
+    let quotes: [u8 x 2] = { '"', '\'' }
+
+    let best_delim: u8 = ','
+    let best_quote: u8 = '"'
+    let best_score = SniffScore { valid: false, modal_fields: 0, consistent_rows: 0, total_rows: 0, quoted_fields: 0, bad_quotes: 0, unclosed: false }
+    let best_has_multi = false
+
+    let di: uint = 0
+    while di < cand_delims.length {
+        let d = cand_delims[di]
+        di++
+        if d == '\r' || d == '\n' : continue
+
+        let qi: uint = 0
+        while qi < 2 {
+            let q = quotes[qi]
+            qi++
+            if d == q : continue
+
+            let score = score_dialect(body, d, q)
+            if !score.valid : continue
+
+            if !best_score.valid {
+                best_score = score
+                best_delim = d
+                best_quote = q
+                best_has_multi = score.modal_fields >= 2
+                continue
+            }
+
+            if is_better_score(score, best_score) {
+                best_score = score
+                best_delim = d
+                best_quote = q
+                best_has_multi = score.modal_fields >= 2
+            }
+        }
+    }
+
+    if best_has_multi {
+        opts.delimiter = best_delim
+        opts.quote = best_quote
+    } else if best_score.valid {
+        // Single-column input: keep default delimiter `,`, still adopt detected quote if cleaner
+        opts.quote = best_quote
+    }
+
+    opts.line_ending = detect_line_ending(body, opts.quote)
+    opts.header = detect_header(body, opts.delimiter, opts.quote)
+    return opts
+}
+
+/// Reads up to `sample_size` bytes (default 8 KiB) from the file at `path` and detects its CSV
+/// dialect with `sniff`.
++ fn sniff_file(path: String, sample_size: uint (8192), delimiters: ?local &[u8] (null)) Options !Error {
+    let stream = fs.stream(path) ! throw .io("Cannot open '" + path + "': " + E, 0, 0)
+    let want = sample_size == 0 ? 8192 : sample_size
+    if want > SNIFF_MAX_BYTES : want = SNIFF_MAX_BYTES
+    let buf = ByteBuffer.new(want)
+    let scratch: [u8 x 4096] = { 0... }
+    let slice: local mut &[u8] = &scratch
+    while buf.length < want {
+        let rem = want - buf.length
+        let ask = rem < slice.length ? rem : slice.length
+        let n = stream.read(slice.view(0, ask)) ! {
+            stream.close() _
+            if E is .closed : break
+            throw .io("Reading '" + path + "' failed: " + E, 0, 0)
+        }
+        if n == 0 : break
+        if n > ask : n = ask
+        buf.write(slice.view(0, n))
+    }
+    stream.close() _
+    return sniff(buf.view(), delimiters)
+}
+
+fn score_dialect(data: local &[u8], delim: u8, quote: u8) SniffScore {
+    let rows = Array[SniffRow]{}
+    let pos: uint = 0
+    let len = data.length
+    while pos < len && rows.length < SNIFF_MAX_ROWS {
+        // Skip empty lines
+        if data[pos] == '\n' {
+            pos++
+            continue
+        }
+        if data[pos] == '\r' {
+            pos++
+            if pos < len && data[pos] == '\n' : pos++
+            continue
+        }
+        let r, next_pos = scan_sniff_row(data, pos, delim, quote)
+        rows.append(r)
+        pos = next_pos
+    }
+
+    // If the sample was truncated mid-line and we have at least 2 complete rows, drop the trailing partial line
+    let use_count = rows.length
+    if use_count >= 3 && !rows[use_count - 1].ended_with_newline {
+        use_count--
+    }
+    if use_count == 0 {
+        return SniffScore { valid: false, modal_fields: 0, consistent_rows: 0, total_rows: 0, quoted_fields: 0, bad_quotes: 0, unclosed: false }
+    }
+
+    let total_quoted: uint = 0
+    let total_bad: uint = 0
+    let any_unclosed = false
+    let i: uint = 0
+    while i < use_count {
+        let r = rows[i]
+        total_quoted += r.quoted
+        total_bad += r.bad_quotes
+        if r.unclosed : any_unclosed = true
+        i++
+    }
+
+    // Compute the modal (most frequent) field count across sampled rows
+    let modal_fields: uint = 0
+    let modal_count: uint = 0
+    i = 0
+    while i < use_count {
+        let f = rows[i].fields
+        let freq: uint = 0
+        let j: uint = 0
+        while j < use_count {
+            if rows[j].fields == f : freq++
+            j++
+        }
+        if freq > modal_count || (freq == modal_count && f > modal_fields) {
+            modal_count = freq
+            modal_fields = f
+        }
+        i++
+    }
+
+    return SniffScore {
+        valid: true
+        modal_fields: modal_fields
+        consistent_rows: modal_count
+        total_rows: use_count
+        quoted_fields: total_quoted
+        bad_quotes: total_bad
+        unclosed: any_unclosed
+    }
+}
+
+fn is_better_score(a: SniffScore, b: SniffScore) bool {
+    // Unclosed quotes are strongly disqualified against closed ones
+    if a.unclosed != b.unclosed : return !a.unclosed
+
+    let a_multi = a.modal_fields >= 2
+    let b_multi = b.modal_fields >= 2
+    if a_multi != b_multi : return a_multi
+
+    if !a_multi {
+        // Both single-column: prefer cleaner quoting, then more quoted fields
+        if a.bad_quotes != b.bad_quotes : return a.bad_quotes < b.bad_quotes
+        return a.quoted_fields > b.quoted_fields
+    }
+
+    // Penalize malformed quoting when comparing multi-column candidates
+    let a_clean = a.bad_quotes == 0
+    let b_clean = b.bad_quotes == 0
+    if a_clean != b_clean : return a_clean
+
+    // Consistency ratio (consistent_rows / total_rows), scaled to integer 0..1000
+    let a_cons = (a.consistent_rows * 1000) / a.total_rows
+    let b_cons = (b.consistent_rows * 1000) / b.total_rows
+
+    // Strong consistency (all or nearly all rows match) beats ragged splits
+    let a_high = a_cons >= 900
+    let b_high = b_cons >= 900
+    if a_high != b_high : return a_high
+
+    // Combined rank: consistency + reward for more columns (capped to prevent noisy delimiters winning)
+    let a_cols = a.modal_fields > 32 ? 32 : a.modal_fields
+    let b_cols = b.modal_fields > 32 ? 32 : b.modal_fields
+    let a_rank = a_cons * 4 + a_cols * 40 + (a.quoted_fields > 0 ? 30 : 0)
+    let b_rank = b_cons * 4 + b_cols * 40 + (b.quoted_fields > 0 ? 30 : 0)
+    if a_rank != b_rank : return a_rank > b_rank
+    if a.quoted_fields != b.quoted_fields : return a.quoted_fields > b.quoted_fields
+    return false
+}
+
+fn scan_sniff_row(data: local &[u8], start: uint, delim: u8, quote: u8) (SniffRow, uint) {
+    let len = data.length
+    let i = start
+    let fields: uint = 0
+    let quoted: uint = 0
+    let bad_quotes: uint = 0
+    let unclosed = false
+    let ended_nl = false
+
+    while true {
+        fields++
+        // Allow optional leading spaces/tabs before a quoted field
+        let p = i
+        while p < len && (data[p] == ' ' || data[p] == '\t') && data[p] != delim : p++
+
+        if p < len && data[p] == quote {
+            quoted++
+            i = p + 1
+            let closed = false
+            while i < len {
+                let ch = data[i]
+                if ch == quote {
+                    if i + 1 < len && data[i + 1] == quote {
+                        i += 2
+                        continue
+                    }
+                    i++
+                    closed = true
+                    break
+                }
+                i++
+            }
+            if !closed {
+                unclosed = true
+                break
+            }
+            // Skip trailing spaces/tabs after closing quote
+            while i < len && (data[i] == ' ' || data[i] == '\t') && data[i] != delim : i++
+            if i < len && data[i] != delim && data[i] != '\n' && data[i] != '\r' {
+                bad_quotes++
+                while i < len && data[i] != delim && data[i] != '\n' && data[i] != '\r' : i++
+            }
+        } else {
+            while i < len {
+                let ch = data[i]
+                if ch == delim || ch == '\n' || ch == '\r' : break
+                if ch == quote : bad_quotes++
+                i++
+            }
+        }
+
+        if i >= len : break
+        if data[i] == delim {
+            i++
+            continue
+        }
+        if data[i] == '\r' {
+            i++
+            if i < len && data[i] == '\n' : i++
+            ended_nl = true
+            break
+        }
+        if data[i] == '\n' {
+            i++
+            ended_nl = true
+            break
+        }
+    }
+
+    return (SniffRow {
+        fields: fields
+        quoted: quoted
+        bad_quotes: bad_quotes
+        unclosed: unclosed
+        ended_with_newline: ended_nl
+    }, i)
+}
+
+fn detect_line_ending(data: local &[u8], quote: u8) String {
+    let len = data.length
+    let i: uint = 0
+    let in_quote = false
+    while i < len {
+        let ch = data[i]
+        if in_quote {
+            if ch == quote {
+                if i + 1 < len && data[i + 1] == quote {
+                    i += 2
+                    continue
+                }
+                in_quote = false
+            }
+            i++
+            continue
+        }
+        if ch == quote {
+            in_quote = true
+            i++
+            continue
+        }
+        if ch == '\r' {
+            if i + 1 < len && data[i + 1] == '\n' : return "\r\n"
+            return "\r"
+        }
+        if ch == '\n' : return "\n"
+        i++
+    }
+    return "\r\n"
+}
+
+struct CellRange {
+    start: uint
+    length: uint
+    kind: u8
+}
+
+fn detect_header(data: local &[u8], delim: u8, quote: u8) bool {
+    let row0 = Array[CellRange]{}
+    let pos: uint = 0
+    let len = data.length
+
+    // Skip leading empty lines
+    while pos < len && (data[pos] == '\n' || data[pos] == '\r') : pos++
+    if pos >= len : return false
+
+    let next0, ended0 = read_cell_ranges(data, pos, delim, quote, row0)
+    pos = next0
+    if row0.length == 0 || !ended0 : return false
+
+    let cols = row0.length
+    // Track per-column stats across rows 1..N
+    let num_counts = Array[uint].new(cols)
+    let bool_counts = Array[uint].new(cols)
+    let text_counts = Array[uint].new(cols)
+    let text_len_sum = Array[uint].new(cols)
+    each 0 .. cols as _ {
+        num_counts.append(0)
+        bool_counts.append(0)
+        text_counts.append(0)
+        text_len_sum.append(0)
+    }
+
+    let data_rows: uint = 0
+    let cur = Array[CellRange]{}
+    while pos < len && data_rows < 20 {
+        if data[pos] == '\n' || data[pos] == '\r' {
+            pos++
+            continue
+        }
+        cur.clear()
+        let next_pos, ended = read_cell_ranges(data, pos, delim, quote, cur)
+        pos = next_pos
+        // Ignore truncated trailing line when we already have complete data rows
+        if !ended && data_rows > 0 : break
+        if cur.length != cols : continue
+        data_rows++
+        let c: uint = 0
+        while c < cols {
+            let k = cur[c].kind
+            if k == CELL_NUMBER : num_counts[c] = num_counts[c] + 1
+            else if k == CELL_BOOL : bool_counts[c] = bool_counts[c] + 1
+            else if k == CELL_TEXT {
+                text_counts[c] = text_counts[c] + 1
+                text_len_sum[c] = text_len_sum[c] + cur[c].length
+            }
+            c++
+        }
+    }
+
+    if data_rows == 0 : return false
+
+    let score: int = 0
+    let c: uint = 0
+    while c < cols {
+        let k0 = row0[c].kind
+        let non_text = num_counts[c] + bool_counts[c]
+        if k0 == CELL_NUMBER || k0 == CELL_BOOL {
+            // A number or bool in row 0 strongly indicates data, not a header
+            score -= 3
+        } else if k0 == CELL_EMPTY {
+            score -= 1
+        } else {
+            // Row 0 is text
+            if non_text > 0 && non_text * 2 >= data_rows {
+                // Column data is mostly numbers/bools while row 0 is text -> strong header signal
+                score += 4
+            } else if text_counts[c] > 0 {
+                // Compare row 0 text against data text: duplicate exact value suggests data
+                let r0_slice = data.view(row0[c].start, row0[c].length)
+                if looks_like_header_name(r0_slice) : score += 1
+            }
+        }
+        c++
+    }
+
+    // Duplicate non-empty labels in row 0 are uncommon in headers
+    let dups: uint = 0
+    let a: uint = 0
+    while a < cols {
+        if row0[a].length > 0 {
+            let sa = data.view(row0[a].start, row0[a].length)
+            let b = a + 1
+            while b < cols {
+                if row0[b].length == sa.length && sa.equals(data.view(row0[b].start, row0[b].length)) {
+                    dups++
+                    break
+                }
+                b++
+            }
+        }
+        a++
+    }
+    if dups > 0 : score -= (dups * 2).to(int)
+
+    // Only accept all-text headers if all columns are non-empty text and look header-like,
+    // or if type differences gave a clearly positive score
+    return score > 0
+}
+
+fn read_cell_ranges(data: local &[u8], start: uint, delim: u8, quote: u8, out: Array[CellRange]) (uint, bool) {
+    let len = data.length
+    let i = start
+    let ended_nl = false
+
+    while true {
+        let p = i
+        while p < len && (data[p] == ' ' || data[p] == '\t') && data[p] != delim : p++
+
+        let cell_start = p
+        let cell_end = p
+        if p < len && data[p] == quote {
+            cell_start = p + 1
+            i = p + 1
+            while i < len {
+                if data[i] == quote {
+                    if i + 1 < len && data[i + 1] == quote {
+                        i += 2
+                        continue
+                    }
+                    cell_end = i
+                    i++
+                    break
+                }
+                i++
+            }
+            while i < len && data[i] != delim && data[i] != '\n' && data[i] != '\r' : i++
+        } else {
+            cell_start = i
+            while i < len && data[i] != delim && data[i] != '\n' && data[i] != '\r' : i++
+            cell_end = i
+        }
+
+        let trimmed = trim_sniff_blanks(data.view(cell_start, cell_end >= cell_start ? cell_end - cell_start : 0))
+        let kind = classify_cell(trimmed)
+        let trim_offset = cell_start
+        while trim_offset < cell_end && (data[trim_offset] == ' ' || data[trim_offset] == '\t') : trim_offset++
+        out.append(CellRange { start: trim_offset, length: trimmed.length, kind: kind })
+
+        if i >= len : break
+        if data[i] == delim {
+            i++
+            continue
+        }
+        if data[i] == '\r' {
+            i++
+            if i < len && data[i] == '\n' : i++
+            ended_nl = true
+            break
+        }
+        if data[i] == '\n' {
+            i++
+            ended_nl = true
+            break
+        }
+    }
+    return (i, ended_nl)
+}
+
+fn trim_sniff_blanks(data: local &[u8]) local &[u8] {
+    let start: uint = 0
+    let end = data.length
+    while start < end && (data[start] == ' ' || data[start] == '\t') : start++
+    while end > start && (data[end - 1] == ' ' || data[end - 1] == '\t') : end--
+    return data.view(start, end - start)
+}
+
+fn classify_cell(data: local &[u8]) u8 {
+    if data.length == 0 : return CELL_EMPTY
+    if is_numeric_bytes(data) : return CELL_NUMBER
+    if data.equals_ignore_ascii_case("true") || data.equals_ignore_ascii_case("false") || data.equals_ignore_ascii_case("yes") || data.equals_ignore_ascii_case("no") {
+        return CELL_BOOL
+    }
+    return CELL_TEXT
+}
+
+fn looks_like_header_name(data: local &[u8]) bool {
+    if data.length == 0 || data.length > 64 : return false
+    let has_alpha = false
+    let i: uint = 0
+    while i < data.length {
+        let ch = data[i]
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') : has_alpha = true
+        else if ch == '\n' || ch == '\r' || ch == '@' : return false
+        i++
+    }
+    return has_alpha
+}

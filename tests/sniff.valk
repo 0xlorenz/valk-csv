@@ -1,0 +1,105 @@
+use csv
+use valk.fs
+
+test "sniff detects common delimiters, quotes, line endings, and BOM" {
+    // Standard comma CSV with CRLF and header
+    let comma = "name,age,active\r\nAda,36,true\r\nBob,41,false\r\n"
+    let o1 = csv.sniff(comma)
+    assert(o1.delimiter == ',')
+    assert(o1.quote == '"')
+    assert(o1.line_ending == "\r\n")
+    assert(o1.header)
+    assert(!o1.bom)
+
+    // Semicolon CSV with quoted fields containing commas and LF
+    let semi = "\"Smith, John\";42;Paris\n\"Doe, Jane\";35;Berlin\n\"Roe, Bob\";28;Rome\n"
+    let o2 = csv.sniff(semi)
+    assert(o2.delimiter == ';')
+    assert(o2.quote == '"')
+    assert(o2.line_ending == "\n")
+    assert(!o2.header)
+
+    // European decimal commas with semicolon delimiter + header + BOM
+    let euro = bom() + "item;price;qty\r\napple;1,50;10\r\nbanana;2,75;20\r\ncherry;3,20;5\r\n"
+    let o3 = csv.sniff(euro)
+    assert(o3.delimiter == ';')
+    assert(o3.bom)
+    assert(o3.header)
+    assert(o3.line_ending == "\r\n")
+
+    // Tab-delimited TSV with header
+    let tsv = "id\tname\tscore\n1\tAda\t99.5\n2\tGrace\t100.0\n"
+    let o4 = csv.sniff(tsv)
+    assert(o4.delimiter == '\t')
+    assert(o4.line_ending == "\n")
+    assert(o4.header)
+
+    // Pipe-delimited with single quotes and CR line endings
+    let pipe = "'a|b'|10|true\r'c''d'|20|false\r'e|f'|30|true\r"
+    let o5 = csv.sniff(pipe)
+    assert(o5.delimiter == '|')
+    assert(o5.quote == '\'')
+    assert(o5.line_ending == "\r")
+    assert(!o5.header)
+
+    // Custom delimiter candidate list
+    let colon = "user:uid:gid\nroot:0:0\nbin:1:1\n"
+    let o6 = csv.sniff(colon, ",;\t|:")
+    assert(o6.delimiter == ':')
+    assert(o6.header)
+}
+
+test "sniff handles edge cases: empty, BOM-only, single-column, multiline quotes, truncated tail" {
+    // Empty input falls back to RFC 4180 defaults
+    let empty = csv.sniff("")
+    assert(empty.delimiter == ',' && empty.quote == '"' && empty.line_ending == "\r\n" && !empty.header && !empty.bom)
+
+    // BOM only
+    let bom_only = csv.sniff(bom())
+    assert(bom_only.bom && bom_only.delimiter == ',' && !bom_only.header)
+
+    // Single-column with header vs numeric-only without header
+    let sc_hdr = csv.sniff("age\n36\n41\n29\n")
+    assert(sc_hdr.delimiter == ',' && sc_hdr.line_ending == "\n" && sc_hdr.header)
+
+    let sc_num = csv.sniff("10\n20\n30\n")
+    assert(sc_num.delimiter == ',' && !sc_num.header)
+
+    // Multiline quoted field containing \n while record line endings are \r\n
+    let multi = "id;note\r\n1;\"line one\nline two\"\r\n2;\"ok\"\r\n"
+    let o_multi = csv.sniff(multi)
+    assert(o_multi.delimiter == ';' && o_multi.line_ending == "\r\n" && o_multi.header)
+
+    // Sample truncated mid-line (and mid-quote) after several complete rows
+    let trunc = "a;b;c\n1;2;3\n4;5;6\n7;\"cut off mid quote"
+    let o_trunc = csv.sniff(trunc)
+    assert(o_trunc.delimiter == ';' && o_trunc.quote == '"' && o_trunc.line_ending == "\n" && o_trunc.header)
+}
+
+test "sniff_file and end-to-end sniff -> decode" {
+    let path = temp_path("sniff_test.csv")
+    let content = bom() + "x;y;label\n1;-2;\"hello, world\"\n3;4;\"two\nlines\"\n5;6;done\n"
+    fs.write(path, content) ! { assert(false) return }
+
+    // Small sample_size truncating in the middle of the file still sniffs accurately
+    let detected = csv.sniff_file(path, 48) ! { assert(false) return }
+    assert(detected.delimiter == ';' && detected.bom && detected.line_ending == "\n" && detected.header)
+
+    let pts = csv.decode_file[Point](path, detected) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(pts.length == 3)
+    assert(pts[0].x == 1 && pts[0].y == -2 && pts[0].label == "hello, world")
+    assert(pts[1].label == "two\nlines")
+    assert(pts[2].x == 5 && pts[2].label == "done")
+    fs.delete_file(path) _
+
+    // Missing file throws .io
+    let failed = false
+    csv.sniff_file(__DIR__ + "/missing-sniff.csv") ! {
+        failed = (E is .io)
+    }
+    assert(failed)
+}

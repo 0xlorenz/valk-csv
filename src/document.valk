@@ -108,6 +108,90 @@
     return collect_decoded[T](reader) !>
 }
 
+/// Reads a CSV file at `path` into rows of fields.
+///
+/// Every row is returned, the first one too. Closes the file handle automatically on completion
+/// or error.
++ fn parse_file(path: String, options: ?Options (null)) Array[Array[String]] !Error {
+    let reader = Reader.open(path, options) !>
+    reader.use_header = false
+    let rows = collect_rows(reader) ! {
+        reader.close()
+        throw E
+    }
+    reader.close()
+    return rows
+}
+
+/// Reads a CSV file at `path` whose first row is a header into one map per row.
++ fn parse_maps_file(path: String, options: ?Options (null)) Array[Map[String]] !Error {
+    let reader = Reader.open(path, options) !>
+    reader.use_header = true
+    let maps = collect_maps(reader) ! {
+        reader.close()
+        throw E
+    }
+    reader.close()
+    return maps
+}
+
+/// Reads a CSV file at `path` whose first row is a header into objects of class or struct `T`.
++ fn decode_file[T](path: String, options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.open(path, options) !>
+    reader.use_header = true
+    let items = collect_decoded[T](reader) ! {
+        reader.close()
+        throw E
+    }
+    reader.close()
+    return items
+}
+
+/// Reads a headerless CSV file at `path` into objects of class or struct `T` by field declaration
+/// order.
++ fn decode_file_positional[T](path: String, options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.open(path, options) !>
+    reader.use_header = false
+    let items = collect_decoded_positional[T](reader) ! {
+        reader.close()
+        throw E
+    }
+    reader.close()
+    return items
+}
+
+/// Reads a headerless CSV file at `path` into objects of class or struct `T` using caller-supplied
+/// `columns` as the header names.
++ fn decode_file_with_header[T](path: String, columns: Array[String], options: ?Options (null)) Array[T] !Error {
+    let reader = Reader.open(path, options) !>
+    reader.set_header(columns)
+    let items = collect_decoded[T](reader) ! {
+        reader.close()
+        throw E
+    }
+    reader.close()
+    return items
+}
+
+/// Streams rows from `data` (any `String` or `local &[u8]`) to `on_row` using a zero-copy `Row`
+/// view without allocating row arrays or heap closures. Return `false` from `on_row` to stop
+/// early.
++ fn each_row(data: local &[u8], on_row: local fn(Row)(bool), options: ?Options (null)) !Error {
+    let reader = Reader.from_bytes(data, options)
+    reader.each_row(on_row) !>
+}
+
+/// Streams rows from the file at `path` to `on_row` using a zero-copy `Row` view, closing the
+/// file automatically on completion, early stop, or error.
++ fn each_row_file(path: String, on_row: local fn(Row)(bool), options: ?Options (null)) !Error {
+    let reader = Reader.open(path, options) !>
+    reader.each_row(on_row) ! {
+        reader.close()
+        throw E
+    }
+    reader.close()
+}
+
 fn collect_rows(reader: Reader) Array[Array[String]] !Error {
     let rows = Array[Array[String]]{}
     while true {

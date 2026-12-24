@@ -7,6 +7,26 @@ Namespaces: [main](#main)
 
 # main
 
+## Enums for 'main'
+
+```js
+// Controls when `Writer` wraps fields in quotes.
++ enum QuoteStyle { minimal, always, non_numeric, never }
+```
+
+### QuoteStyle
+
+Controls when `Writer` wraps fields in quotes.
+
+- `minimal` (default): quotes only fields that need it (containing the delimiter, quote,
+  active escape, line breaks, leading/trailing spaces or tabs, a leading comment byte in the
+  first column, a leading UTF-8 BOM at the start of the output, or a single empty field row).
+- `always`: quotes every field.
+- `non_numeric`: quotes every non-numeric field while leaving numbers unquoted when safe.
+  Typed encoders (`encode_of`, `write_object`, `write_value`) use the field's static type;
+  untyped string/byte writers inspect whether the field text is a clean decimal number.
+- `never`: never quotes fields (escaping special bytes only if `escape` is set).
+
 ## Functions for 'main'
 
 ```js
@@ -16,12 +36,22 @@ Namespaces: [main](#main)
 + fn decode_bytes_to[T](data: local &[u8], options: ?Options (null)) Array[T] !Error
 // Reads headerless CSV bytes into objects of class or struct `T` using caller-supplied `columns` as the column names.
 + fn decode_bytes_with_header[T](data: local &[u8], columns: Array[String], options: ?Options (null)) Array[T] !Error
+// Reads a CSV file at `path` whose first row is a header into objects of class or struct `T`.
++ fn decode_file[T](path: String, options: ?Options (null)) Array[T] !Error
+// Reads a headerless CSV file at `path` into objects of class or struct `T` by field declaration order.
++ fn decode_file_positional[T](path: String, options: ?Options (null)) Array[T] !Error
+// Reads a headerless CSV file at `path` into objects of class or struct `T` using caller-supplied `columns` as the header names.
++ fn decode_file_with_header[T](path: String, columns: Array[String], options: ?Options (null)) Array[T] !Error
 // Reads headerless CSV text into objects of class or struct `T` by mapping non-skipped fields in declaration order to columns `0, 1, 2, ...`.
 + fn decode_positional[T](text: String, options: ?Options (null)) Array[T] !Error
 // Reads CSV text whose first row is a header into objects of your own class or struct.
 + fn decode_to[T](text: String, options: ?Options (null)) Array[T] !Error
 // Reads headerless CSV text into objects of class or struct `T` using caller-supplied `columns` as the column names.
 + fn decode_with_header[T](text: String, columns: Array[String], options: ?Options (null)) Array[T] !Error
+// Streams rows from `data` (any `String` or `local &[u8]`) to `on_row` using a zero-copy `Row` view without allocating row arrays or heap closures. Return `false` from `on_row` to stop early.
++ fn each_row(data: local &[u8], on_row: local fn(Row)(bool), options: ?Options (null)) void !Error
+// Streams rows from the file at `path` to `on_row` using a zero-copy `Row` view, closing the file automatically on completion, early stop, or error.
++ fn each_row_file(path: String, on_row: local fn(Row)(bool), options: ?Options (null)) void !Error
 // Writes rows as CSV text.
 + fn encode(rows: Array[Array[String]], options: ?Options (null)) String
 // Writes rows as CSV directly to `out` and returns the number of bytes written.
@@ -38,10 +68,24 @@ Namespaces: [main](#main)
 + fn parse(text: String, options: ?Options (null)) Array[Array[String]] !Error
 // Reads CSV bytes into rows of fields.
 + fn parse_bytes(data: local &[u8], options: ?Options (null)) Array[Array[String]] !Error
+// Reads a CSV file at `path` into rows of fields.
++ fn parse_file(path: String, options: ?Options (null)) Array[Array[String]] !Error
 // Reads CSV text whose first row is a header into one map per row, from column name to field.
 + fn parse_maps(text: String, options: ?Options (null)) Array[Map[String]] !Error
 // Reads CSV bytes whose first row is a header into one map per row, from column name to field.
 + fn parse_maps_bytes(data: local &[u8], options: ?Options (null)) Array[Map[String]] !Error
+// Reads a CSV file at `path` whose first row is a header into one map per row.
++ fn parse_maps_file(path: String, options: ?Options (null)) Array[Map[String]] !Error
+// Detects the CSV dialect (`delimiter`, `quote`, `line_ending`, `header`, and `bom`) from a sample of CSV text or bytes.
++ fn sniff(sample: local &[u8], delimiters: ?local &[u8] (null)) Options
+// Reads up to `sample_size` bytes (default 8 KiB) from the file at `path` and detects its CSV dialect with `sniff`.
++ fn sniff_file(path: String, sample_size: uint (8192), delimiters: ?local &[u8] (null)) Options !Error
+// Writes `rows` directly to the file at `path` (creating or truncating it).
++ fn write_file(path: String, rows: Array[Array[String]], options: ?Options (null)) void !Error
+// Writes map rows (with `columns` as the header row) directly to the file at `path`.
++ fn write_maps_file(path: String, rows: Array[Map[String]], columns: Array[String], options: ?Options (null)) void !Error
+// Writes objects of a class or struct (with a header row) directly to the file at `path`.
++ fn write_objects_file(path: String, items: Array[$T], options: ?Options (null)) void !Error
 ```
 
 ### decode_bytes_positional
@@ -57,6 +101,20 @@ Reads CSV bytes whose first row is a header into objects of class or struct `T`.
 
 Reads headerless CSV bytes into objects of class or struct `T` using caller-supplied `columns`
 as the column names.
+
+### decode_file
+
+Reads a CSV file at `path` whose first row is a header into objects of class or struct `T`.
+
+### decode_file_positional
+
+Reads a headerless CSV file at `path` into objects of class or struct `T` by field declaration
+order.
+
+### decode_file_with_header
+
+Reads a headerless CSV file at `path` into objects of class or struct `T` using caller-supplied
+`columns` as the header names.
 
 ### decode_positional
 
@@ -90,6 +148,17 @@ let users = csv.decode_to[User](text) ! panic("%{E.message} at line %{E.line}")
 
 Reads headerless CSV text into objects of class or struct `T` using caller-supplied `columns`
 as the column names.
+
+### each_row
+
+Streams rows from `data` (any `String` or `local &[u8]`) to `on_row` using a zero-copy `Row`
+view without allocating row arrays or heap closures. Return `false` from `on_row` to stop
+early.
+
+### each_row_file
+
+Streams rows from the file at `path` to `on_row` using a zero-copy `Row` view, closing the
+file automatically on completion, early stop, or error.
 
 ### encode
 
@@ -148,6 +217,13 @@ Reads CSV bytes into rows of fields.
 
 Behaves like `parse`, accepting any byte slice (such as a `ByteBuffer` view or stack buffer).
 
+### parse_file
+
+Reads a CSV file at `path` into rows of fields.
+
+Every row is returned, the first one too. Closes the file handle automatically on completion
+or error.
+
 ### parse_maps
 
 Reads CSV text whose first row is a header into one map per row, from column name to field.
@@ -162,6 +238,41 @@ println(users[0].get("age") !? "") // 36
 ### parse_maps_bytes
 
 Reads CSV bytes whose first row is a header into one map per row, from column name to field.
+
+### parse_maps_file
+
+Reads a CSV file at `path` whose first row is a header into one map per row.
+
+### sniff
+
+Detects the CSV dialect (`delimiter`, `quote`, `line_ending`, `header`, and `bom`) from a
+sample of CSV text or bytes.
+
+Inspects up to 16 KiB / 40 rows without allocating per-field strings. Pass custom candidate
+`delimiters` (e.g. `",;\t|:"`) to override the default candidate set `",;\t|"`. Falls back
+cleanly to standard RFC 4180 defaults on empty or single-column input.
+
+```valk
+let opts = csv.sniff(sample)
+let rows = csv.parse(sample, opts) ! panic(E.message)
+```
+
+### sniff_file
+
+Reads up to `sample_size` bytes (default 8 KiB) from the file at `path` and detects its CSV
+dialect with `sniff`.
+
+### write_file
+
+Writes `rows` directly to the file at `path` (creating or truncating it).
+
+### write_maps_file
+
+Writes map rows (with `columns` as the header row) directly to the file at `path`.
+
+### write_objects_file
+
+Writes objects of a class or struct (with a header row) directly to the file at `path`.
 
 ## Classes for 'main'
 
@@ -207,6 +318,8 @@ Both are 0 when the error has no place in the text, such as a failed write.
 + class Options {
     // Writing: starts the output with a UTF-8 byte order mark, which Excel needs to read the text as UTF-8.
     + bom: bool
+    // Reading: match header column names ASCII case-insensitively (`Name`, `name`, `NAME`). Original header casing is preserved in `header()` and `next_map()`.
+    + case_insensitive_headers: bool
     // Reading: skips lines that start with this byte, such as `#`. 0 turns comments off.
     + comment: u8
     // The byte between fields: `,` by default, `;` or `\t` for other dialects.
@@ -225,8 +338,10 @@ Both are 0 when the error has no place in the text, such as a failed write.
     + max_rows: uint
     // The byte that quotes a field. Inside a quoted field it is written twice unless `escape` is set.
     + quote: u8
-    // Writing: quotes every field, not only the ones that need it.
+    // Writing: quotes every field, not only the ones that need it. Equivalent to `quote_style: QuoteStyle.always`.
     + quote_all: bool
+    // Writing: quote policy (`minimal`, `always`, `non_numeric`, or `never`).
+    + quote_style: QuoteStyle
     // Whether quoting is enabled. Set to `false` for raw unquoted formats (such as raw TSV) where literal quote bytes are treated as ordinary data.
     + quoting: bool
     // Reading: skips lines that are empty. When false an empty line is a row with one empty field.
@@ -237,6 +352,17 @@ Both are 0 when the error has no place in the text, such as a failed write.
     + strict: bool
     // Reading: removes spaces and tabs around unquoted fields, and allows them around quoted fields.
     + trim: bool
+
+    // Microsoft Excel UTF-8 CSV dialect (comma-delimited, `\r\n` line endings, UTF-8 BOM).
+    + static fn excel(header: bool (false)) Options
+    // Semicolon-delimited CSV dialect commonly used in European Excel exports.
+    + static fn semicolon(header: bool (false)) Options
+    // Tab-separated values with standard quoting and `\n` line endings.
+    + static fn tsv(header: bool (false)) Options
+    // Raw unquoted tab-separated values with `\n` line endings (`quoting: false`).
+    + static fn tsv_raw(header: bool (false)) Options
+    // Standard comma-delimited CSV with Unix `\n` line endings.
+    + static fn unix(header: bool (false)) Options
 }
 ```
 
@@ -250,6 +376,9 @@ Every field has a default, so only what differs has to be named:
 let options = csv.Options { delimiter: ';', header: true }
 ```
 
+Common presets are available as constructors: `Options.tsv()`, `Options.tsv_raw()`,
+`Options.excel()`, `Options.semicolon()`, and `Options.unix()`.
+
 The same options can be given to a `Reader` and a `Writer`, so a file is written the way it
 is read. Options that make no sense, such as a delimiter that is also the quote, panic when
 the reader or writer is made.
@@ -258,6 +387,11 @@ the reader or writer is made.
 
 Writing: starts the output with a UTF-8 byte order mark, which Excel needs to read the
 text as UTF-8.
+
+#### case_insensitive_headers
+
+Reading: match header column names ASCII case-insensitively (`Name`, `name`, `NAME`).
+Original header casing is preserved in `header()` and `next_map()`.
 
 #### comment
 
@@ -304,7 +438,12 @@ is set.
 
 #### quote_all
 
-Writing: quotes every field, not only the ones that need it.
+Writing: quotes every field, not only the ones that need it. Equivalent to
+`quote_style: QuoteStyle.always`.
+
+#### quote_style
+
+Writing: quote policy (`minimal`, `always`, `non_numeric`, or `never`).
 
 #### quoting
 
@@ -331,11 +470,33 @@ RFC 4180 exactly.
 Reading: removes spaces and tabs around unquoted fields, and allows them around quoted
 fields.
 
+#### excel
+
+Microsoft Excel UTF-8 CSV dialect (comma-delimited, `\r\n` line endings, UTF-8 BOM).
+
+#### semicolon
+
+Semicolon-delimited CSV dialect commonly used in European Excel exports.
+
+#### tsv
+
+Tab-separated values with standard quoting and `\n` line endings.
+
+#### tsv_raw
+
+Raw unquoted tab-separated values with `\n` line endings (`quoting: false`).
+
+#### unix
+
+Standard comma-delimited CSV with Unix `\n` line endings.
+
 ```js
 // Reads CSV one row at a time, from text in memory, a byte slice, a file, or any `io.Reader`.
 + class Reader {
     // The line the last row that was read starts on, counting from one.
     ~ line: uint
+    // The 1-based index of the current/last data record (excludes the header row, comments, and skipped empty lines; 0 before any data record is read).
+    ~ record: uint
 
     // Closes the file that `open` opened. Rows that were not read yet are not returned.
     + fn close() void
@@ -345,6 +506,8 @@ fields.
     + fn decoder[T]() RowDecoder[T] !Error
     // Creates a reusable positional `RowDecoder[T]` for headerless CSVs, mapping non-skipped fields of `T` to columns `0, 1, 2, ...` in declaration order.
     + fn decoder_positional[T]() RowDecoder[T]
+    // Iterates every remaining row, invoking `on_row` with a zero-copy `Row` view without allocating row arrays or heap closures. Return `false` from `on_row` to stop early.
+    + fn each_row(on_row: local fn(Row)(bool)) void !Error
     // Returns field `index` of the last row, or `null` when it has no such field.
     + fn field(index: uint) ?String
     // Parses field `index` of the last row directly into `T` (`String`, any integer type, `f32`/`f64`, `bool`, any `enum`, or a nullable one of those).
@@ -387,6 +550,14 @@ fields.
     + fn next_to[T]() ?T !Error
     // Opens a file and reads it `chunk_size` bytes at a time.
     + static fn open(path: String, options: ?Options (null), chunk_size: uint (65536)) Reader !Error
+    // Resets this reader to read from a new `io.Reader`, reusing internal buffers and span storage.
+    + fn reset(source: Reader, options: ?Options (null)) void
+    // Resets this reader to read from a byte slice snapshot, reusing internal buffers and span storage.
+    + fn reset_bytes(data: local &[u8], options: ?Options (null)) void
+    // Resets this reader to read from `text` in memory without copying, reusing internal buffers and span storage.
+    + fn reset_string(text: String, options: ?Options (null)) void
+    // Returns a zero-copy `Row` view of the last row read by `next_row`.
+    + fn row() Row
     // Supplies column names manually for a headerless CSV input.
     + fn set_header(names: Array[String]) void
 }
@@ -416,6 +587,11 @@ while true {
 
 The line the last row that was read starts on, counting from one.
 
+#### record
+
+The 1-based index of the current/last data record (excludes the header row, comments, and
+skipped empty lines; 0 before any data record is read).
+
 #### close
 
 Closes the file that `open` opened. Rows that were not read yet are not returned.
@@ -441,6 +617,11 @@ exist in the header when a header is present.
 
 Creates a reusable positional `RowDecoder[T]` for headerless CSVs, mapping non-skipped
 fields of `T` to columns `0, 1, 2, ...` in declaration order.
+
+#### each_row
+
+Iterates every remaining row, invoking `on_row` with a zero-copy `Row` view without
+allocating row arrays or heap closures. Return `false` from `on_row` to stop early.
 
 #### field
 
@@ -595,6 +776,33 @@ Opens a file and reads it `chunk_size` bytes at a time.
 
 The file closes automatically when it has been read to the end; `close` closes it sooner.
 
+#### reset
+
+Resets this reader to read from a new `io.Reader`, reusing internal buffers and span storage.
+
+Closes any file previously opened with `open`. When `options` is `null`, the existing
+options are preserved.
+
+#### reset_bytes
+
+Resets this reader to read from a byte slice snapshot, reusing internal buffers and span
+storage.
+
+Closes any file previously opened with `open`. When `options` is `null`, the existing
+options are preserved.
+
+#### reset_string
+
+Resets this reader to read from `text` in memory without copying, reusing internal buffers
+and span storage.
+
+Closes any file previously opened with `open`. When `options` is `null`, the existing
+options are preserved.
+
+#### row
+
+Returns a zero-copy `Row` view of the last row read by `next_row`.
+
 #### set_header
 
 Supplies column names manually for a headerless CSV input.
@@ -604,12 +812,100 @@ After calling `set_header`, column-based APIs (`next_map`, `next_map_into`, `nex
 first row of the input as a header.
 
 ```js
+// A zero-copy view of the `Reader`'s current row.
++ struct Row {
+    // Returns field `index` of this row, or `null` when out of range.
+    + fn field(index: uint) ?String
+    // Parses field `index` of this row directly into `T`.
+    + fn field_as[T](index: uint) T !Error
+    // Parses the field for column `name` of this row directly into `T`.
+    + fn field_as_by_name[T](name: String) T !Error
+    // Returns the field for column `name` of this row, or `null` when the row is shorter than that column.
+    + fn field_by_name(name: String) ?String !Error
+    // Returns field `index` of this row as a byte slice without allocating a `String`.
+    + fn field_bytes(index: uint) ?&[u8]
+    // Returns the bytes of the field for column `name` of this row, or `null` when the row is shorter.
+    + fn field_bytes_by_name(name: String) ?&[u8] !Error
+    // Writes field `index` of this row into `out`, which is cleared first, and returns whether it existed.
+    + fn field_into(index: uint, out: ByteBuffer) bool
+    // Returns the 1-based line and column where field `index` starts.
+    + fn field_position(index: uint) (uint, uint)
+    // Number of fields in this row.
+    + get length: uint
+    // 1-based line number where this row started.
+    + get line: uint
+    // 1-based data record index of this row (excludes the header row, comments, and skipped empty lines).
+    + get record: uint
+    // Copies all fields of this row into a new `Array[String]`.
+    + fn to_array() Array[String]
+}
+```
+
+### Row
+
+A zero-copy view of the `Reader`'s current row.
+
+Obtained from `reader.row()` or passed to the callback of `each_row`. Valid until the reader
+advances to the next row or is reset; `String` values returned by `field` / `field_by_name` /
+`to_array` remain valid afterwards.
+
+#### field
+
+Returns field `index` of this row, or `null` when out of range.
+
+#### field_as
+
+Parses field `index` of this row directly into `T`.
+
+#### field_as_by_name
+
+Parses the field for column `name` of this row directly into `T`.
+
+#### field_by_name
+
+Returns the field for column `name` of this row, or `null` when the row is shorter than that column.
+
+#### field_bytes
+
+Returns field `index` of this row as a byte slice without allocating a `String`.
+
+#### field_bytes_by_name
+
+Returns the bytes of the field for column `name` of this row, or `null` when the row is shorter.
+
+#### field_into
+
+Writes field `index` of this row into `out`, which is cleared first, and returns whether it existed.
+
+#### field_position
+
+Returns the 1-based line and column where field `index` starts.
+
+#### length
+
+Number of fields in this row.
+
+#### line
+
+1-based line number where this row started.
+
+#### record
+
+1-based data record index of this row (excludes the header row, comments, and skipped empty lines).
+
+#### to_array
+
+Copies all fields of this row into a new `Array[String]`.
+
+```js
 // Decodes rows from a `Reader` into objects of class or struct `T`.
 + class RowDecoder[T] {
     // Decodes the reader's current row (after `reader.next_row()` returned `true`) into `T`.
     + fn decode_current() T !Error
     // Reads the next row from the underlying `Reader` and decodes it into `T`, or returns `null` after the last row.
     + fn next() ?T !Error
+    // Re-resolves column indices against the underlying `Reader`'s header after calling `reader.reset*()` or `reader.set_header(...)`, reusing internal storage.
+    + fn reset() void !Error
 }
 ```
 
@@ -641,12 +937,24 @@ Decodes the reader's current row (after `reader.next_row()` returned `true`) int
 Reads the next row from the underlying `Reader` and decodes it into `T`, or returns `null`
 after the last row.
 
+#### reset
+
+Re-resolves column indices against the underlying `Reader`'s header after calling
+`reader.reset*()` or `reader.set_header(...)`, reusing internal storage.
+
+For positional decoders this is a no-op.
+
 ```js
 // Writes CSV rows to any `io.Writer`: a `fs.FileStream`, a socket or a `ByteBuffer`.
 + class Writer {
+    // Number of complete rows written since creation or the last `reset`.
+    ~ rows_written: uint
+
+    // Total bytes emitted since creation or the last `reset` (including buffered bytes not yet flushed).
+    + get bytes_written: uint
     // Flushes any buffered rows and closes the file that `open` opened.
     + fn close() void !Error
-    // Finishes the current streaming row started with `write_field` / `write_field_bytes` and writes the line ending.
+    // Finishes the current streaming row started with `write_field` / `write_field_bytes` / `write_value` and writes the line ending.
     + fn end_row() void !Error
     // Writes the rows that are waiting to the destination.
     + fn flush() void !Error
@@ -654,6 +962,8 @@ after the last row.
     + static fn new(out: Writer, options: ?Options (null), buffer_size: uint (FLUSH_SIZE)) Writer
     // Opens (creating or truncating) a file for writing CSV rows.
     + static fn open(path: String, options: ?Options (null), buffer_size: uint (FLUSH_SIZE)) Writer !Error
+    // Resets this writer to write to a new `io.Writer`, reusing its internal buffer when possible.
+    + fn reset(out: Writer, options: ?Options (null)) void
     // Writes a single field into the current streaming row. Call `end_row` after the last field of each row.
     + fn write_field(text: String) void !Error
     // Writes a single byte-slice field into the current streaming row without allocating a `String`. Call `end_row` after the last field of each row.
@@ -662,6 +972,8 @@ after the last row.
     + fn write_header_of[T]() void !Error
     // Writes one map row using `columns` for column order; missing keys are written as empty fields. Does not allocate an intermediate row array.
     + fn write_map(row: Map[String], columns: Array[String]) void !Error
+    // Writes multiple map rows using `columns` for column order.
+    + fn write_maps(rows: Array[Map[String]], columns: Array[String]) void !Error
     // Writes the fields of a class or struct as one row, in the order they are declared.
     + fn write_object(item: $T) void !Error
     // Writes every object in `items` as a row.
@@ -672,6 +984,8 @@ after the last row.
     + fn write_row_bytes(fields: local &[&[u8]]) void !Error
     // Writes rows one after the other.
     + fn write_rows(rows: Array[Array[String]]) void !Error
+    // Writes a single typed value (`String`, integer, float, `bool`, `enum`, or nullable) into the current streaming row without intermediate string allocations. Respects `QuoteStyle.non_numeric` based on the value's static type. Call `end_row` after the last field of each row.
+    + fn write_value(value: $V) void !Error
 }
 ```
 
@@ -695,6 +1009,14 @@ writer.write_row(.{ "ada", 36 }) ! panic("%{E.message}")
 writer.close() ! panic("%{E.message}")
 ```
 
+#### rows_written
+
+Number of complete rows written since creation or the last `reset`.
+
+#### bytes_written
+
+Total bytes emitted since creation or the last `reset` (including buffered bytes not yet flushed).
+
 #### close
 
 Flushes any buffered rows and closes the file that `open` opened.
@@ -704,8 +1026,8 @@ to its owner. Calling `close` again does nothing.
 
 #### end_row
 
-Finishes the current streaming row started with `write_field` / `write_field_bytes` and
-writes the line ending.
+Finishes the current streaming row started with `write_field` / `write_field_bytes` /
+`write_value` and writes the line ending.
 
 #### flush
 
@@ -723,6 +1045,13 @@ A `ByteBuffer` is written into directly.
 Opens (creating or truncating) a file for writing CSV rows.
 
 Call `close` when finished to flush buffered rows and release the file descriptor.
+
+#### reset
+
+Resets this writer to write to a new `io.Writer`, reusing its internal buffer when possible.
+
+Closes any file previously opened with `open` without flushing (call `flush` or `close`
+first to commit pending rows). When `options` is `null`, the existing options are preserved.
 
 #### write_field
 
@@ -744,6 +1073,10 @@ Respects `$tag(csv: "Header Name")` to rename a column and `$tag(csv: "-")` to s
 
 Writes one map row using `columns` for column order; missing keys are written as empty
 fields. Does not allocate an intermediate row array.
+
+#### write_maps
+
+Writes multiple map rows using `columns` for column order.
 
 #### write_object
 
@@ -771,3 +1104,10 @@ Writes one row from byte slices without allocating `String`s.
 #### write_rows
 
 Writes rows one after the other.
+
+#### write_value
+
+Writes a single typed value (`String`, integer, float, `bool`, `enum`, or nullable) into
+the current streaming row without intermediate string allocations. Respects
+`QuoteStyle.non_numeric` based on the value's static type. Call `end_row` after the last
+field of each row.

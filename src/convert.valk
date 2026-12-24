@@ -23,33 +23,15 @@
     reader: Reader
     // Column index per non-skipped property of T in declaration order; -1 means absent/defaulted
     indices: Array[int]
+    is_positional: bool (false)
 
     static fn for_header(reader: Reader) RowDecoder[T] !Error {
         #if !T.$is_structural
         #error "CSV rows can only be read into a class or a struct"
         #else
-        let indices = Array[int]{}
-        let has_header = reader.header_row.length > 0
-        #loop properties T as prop
-        #if prop.$tag("csv") == "-"
-        #if !prop.$has_default_value
-        #error "Skipped CSV property has no default value"
-        #end
-        #else
-        indices.append({
-            if !has_header : <- -1
-            let col_name = prop.$tag("csv", prop.name)
-            #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-            let maybe_idx: ?uint = reader.columns.get(col_name) ! null
-            <- isset(maybe_idx) ? maybe_idx.to(int) : -1
-            #else
-            let idx = reader.columns.get(col_name) ! throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
-            <- idx.to(int)
-            #end
-        })
-        #end
-        #end
-        return RowDecoder[T] { reader: reader, indices: indices }
+        let dec = RowDecoder[T] { reader: reader, indices: Array[int]{}, is_positional: false }
+        dec.resolve_header() !>
+        return dec
         #end
     }
 
@@ -69,7 +51,48 @@
         col++
         #end
         #end
-        return RowDecoder[T] { reader: reader, indices: indices }
+        return RowDecoder[T] { reader: reader, indices: indices, is_positional: true }
+        #end
+    }
+
+    /// Re-resolves column indices against the underlying `Reader`'s header after calling
+    /// `reader.reset*()` or `reader.set_header(...)`, reusing internal storage.
+    ///
+    /// For positional decoders this is a no-op.
+    + fn reset() !Error {
+        if this.is_positional : return
+        this.reader.need_header() !>
+        this.resolve_header() !>
+    }
+
+    fn resolve_header() !Error {
+        #if !T.$is_structural
+        #error "CSV rows can only be read into a class or a struct"
+        #else
+        let reader = this.reader
+        let indices = this.indices
+        indices.clear()
+        let has_header = reader.header_row.length > 0
+        #loop properties T as prop
+        #if prop.$tag("csv") == "-"
+        #if !prop.$has_default_value
+        #error "Skipped CSV property has no default value"
+        #end
+        #else
+        indices.append({
+            if !has_header : <- -1
+            let col_name = prop.$tag("csv", prop.name)
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable
+            let maybe_idx = reader.lookup_column(col_name)
+            <- isset(maybe_idx) ? maybe_idx.to(int) : -1
+            #else
+            let idx = reader.lookup_column(col_name)
+            if !isset(idx) : throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+            <- idx.to(int)
+            #end
+        })
+        #end
+        #end
         #end
     }
 
@@ -143,7 +166,7 @@ fn validate_header_for[T](reader: Reader) !Error {
     #elif !(prop.$has_explicit_default_value || prop.$type.$is_nullable)
     {
         let col_name = prop.$tag("csv", prop.name)
-        if !reader.columns.has(col_name) {
+        if !isset(reader.lookup_column(col_name)) {
             throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
         }
     }
@@ -170,11 +193,13 @@ fn decode_current_row[T](reader: Reader) T !Error {
             #else
             let col_name = prop.$tag("csv", prop.name)
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable
-            let maybe_idx: ?uint = reader.columns.get(col_name) ! null
+            let maybe_idx = reader.lookup_column(col_name)
             if !isset(maybe_idx) : <- prop.$default_value
             let index = maybe_idx
             #else
-            let index = reader.columns.get(col_name) ! throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+            let idx = reader.lookup_column(col_name)
+            if !isset(idx) : throw .header("The header has no column '" + col_name + "'", reader.header_line, 1)
+            let index = idx
             #end
             if index >= count {
                 #if prop.$has_explicit_default_value || prop.$type.$is_nullable
@@ -308,21 +333,24 @@ fn write_struct_header[T](writer: Writer) {
     #else
     let buffer = writer.buffer
     let options = writer.options
+    let before = buffer.length
     let bom_first = writer.ensure_started()
     let row_start = buffer.length
     let field_index: uint = 0
     #loop properties T as prop
     #if prop.$tag("csv") != "-"
     if field_index > 0 : buffer.write_byte(options.delimiter)
-    writer.put_field_bytes(prop.$tag("csv", prop.name).view(), field_index == 0, bom_first && field_index == 0)
+    writer.put_field_bytes_typed(prop.$tag("csv", prop.name).view(), field_index == 0, bom_first && field_index == 0, false)
     field_index++
     #end
     #end
-    if field_index == 1 && options.quoting && !options.quote_all && buffer.length == row_start {
+    if field_index == 1 && writer_quotes_enabled(options) && !writer_quote_all(options) && buffer.length == row_start {
         buffer.write_byte(options.quote)
         buffer.write_byte(options.quote)
     }
     buffer.write(options.line_ending)
+    if writer.direct : writer.written_bytes += buffer.length - before
+    writer.rows_written++
     #end
 }
 
@@ -334,6 +362,7 @@ fn write_struct_row(writer: Writer, item: $T) {
     #else
     let buffer = writer.buffer
     let options = writer.options
+    let before = buffer.length
     let bom_first = writer.ensure_started()
     let row_start = buffer.length
     let field_index: uint = 0
@@ -344,18 +373,20 @@ fn write_struct_row(writer: Writer, item: $T) {
     field_index++
     #end
     #end
-    if field_index == 1 && options.quoting && !options.quote_all && buffer.length == row_start {
+    if field_index == 1 && writer_quotes_enabled(options) && !writer_quote_all(options) && buffer.length == row_start {
         buffer.write_byte(options.quote)
         buffer.write_byte(options.quote)
     }
     buffer.write(options.line_ending)
+    if writer.direct : writer.written_bytes += buffer.length - before
+    writer.rows_written++
     #end
 }
 
 fn write_field_value(writer: Writer, value: $V, first: bool, at_start: bool) {
     #if V.$is_nullable
     if !isset(value) {
-        if writer.options.quoting && writer.options.quote_all {
+        if writer_quotes_enabled(writer.options) && writer_quote_all(writer.options) {
             writer.buffer.write_byte(writer.options.quote)
             writer.buffer.write_byte(writer.options.quote)
         }
@@ -363,20 +394,20 @@ fn write_field_value(writer: Writer, value: $V, first: bool, at_start: bool) {
     }
     write_field_value(writer, value, first, at_start)
     #elif V.$is_enum
-    writer.put_field_bytes(value.to(String).view(), first, at_start)
+    writer.put_field_bytes_typed(value.to(String).view(), first, at_start, false)
     #elif V.$is_type_of(String)
-    writer.put_field_bytes(value.view(), first, at_start)
+    writer.put_field_bytes_typed(value.view(), first, at_start, false)
     #elif V.$is_bool
     let text = value ? "true" : "false"
-    writer.put_field_bytes(text.view(), first, at_start)
+    writer.put_field_bytes_typed(text.view(), first, at_start, false)
     #elif V.$is_float
     let buf: [u8 x 64] = { 0... }
     let slice: local mut &[u8] = &buf
     let len = value.to_shortest_string_in(slice)
-    writer.put_field_bytes(slice.view(0, len), first, at_start)
+    writer.put_field_bytes_typed(slice.view(0, len), first, at_start, true)
     #elif V.$is_integer
     let opts = writer.options
-    if !opts.quote_all && opts.comment == 0 && (opts.delimiter < '-' || opts.delimiter > '9') && (!opts.quoting || opts.quote < '-' || opts.quote > '9') && (opts.escape == 0 || opts.escape < '-' || opts.escape > '9') {
+    if !writer_quote_all(opts) && opts.comment == 0 && (opts.delimiter < '-' || opts.delimiter > '9') && (!writer_quotes_enabled(opts) || opts.quote < '-' || opts.quote > '9') && (opts.escape == 0 || opts.escape < '-' || opts.escape > '9') {
         #if V.$is_signed
         writer.buffer.write_int_ascii(value.to(int))
         #else
@@ -391,7 +422,7 @@ fn write_field_value(writer: Writer, value: $V, first: bool, at_start: bool) {
     #else
     let len = format_uint_decimal(value.to(uint), slice)
     #end
-    writer.put_field_bytes(slice.view(0, len), first, at_start)
+    writer.put_field_bytes_typed(slice.view(0, len), first, at_start, true)
     #else
     #error "A CSV field can only be written from a String, a number, a bool, an enum, or a nullable one of those"
     #end

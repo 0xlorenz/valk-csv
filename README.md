@@ -4,7 +4,7 @@ CSV for [Valk](https://valk-lang.dev): reading and writing RFC 4180 (and common 
 row from a file of any size, and straight into and out of your own classes. Purely written in Valk,
 with no os-package dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -46,12 +46,14 @@ fs.write("products.csv", csv.encode_of(products)) ! panic("Cannot write the file
 
 | Task | Simple API | High-Performance API |
 |---|---|---|
-| Parse rows | `csv.parse(text)` / `csv.parse_bytes(slice)` | `Reader.next_row()` + `field(i)` / `field_bytes(i)` / `field_into(i, buf)` / `field_as[T](i)` |
-| Reuse row containers | `Reader.next()` / `Reader.next_map()` | `Reader.next_into(row)` / `Reader.next_map_into(map)` |
-| Decode structs | `csv.decode_to[T](text)` / `csv.decode_bytes_to[T](slice)` | `Reader.decoder[T]()` (`RowDecoder[T]` — resolves columns once, zero map lookups per row) |
+| Parse rows | `csv.parse(text)` / `csv.parse_bytes(slice)` / `csv.parse_file(path)` | `Reader.next_row()` + `row()` / `field_bytes(i)` / `field_into(i, buf)` / `field_as[T](i)` |
+| Stream with callback | `csv.each_row(data, cb)` / `csv.each_row_file(path, cb)` | `Reader.each_row(cb)` (zero-copy `Row` view, `local fn` callback, no closure alloc) |
+| Reuse handles | `Reader.next()` / `Reader.next_map()` | `Reader.next_into(row)` / `next_map_into(map)` / `reset*()` / `Writer.reset()` |
+| Decode structs | `csv.decode_to[T](text)` / `csv.decode_file[T](path)` | `Reader.decoder[T]()` (`RowDecoder[T]` with `reset()` — resolves columns once) |
 | Headerless structs | `csv.decode_positional[T](text)` / `csv.decode_with_header[T](text, cols)` | `Reader.decoder_positional[T]()` / `Reader.set_header(cols)` |
-| Write rows | `csv.encode(rows)` / `csv.encode_maps(rows, cols)` | `csv.encode_into(rows, out)` / `Writer.write_row_bytes` / `write_field_bytes` + `end_row` |
-| Write structs | `csv.encode_of(items)` | `csv.encode_of_into(items, out)` / `Writer.write_object(item)` / `Writer.write_objects(items)` |
+| Write rows | `csv.encode(rows)` / `csv.encode_maps(rows, cols)` / `csv.write_file(path, rows)` | `csv.encode_into(rows, out)` / `Writer.write_row_bytes` / `write_field_bytes` / `write_value` + `end_row` |
+| Write structs | `csv.encode_of(items)` / `csv.write_objects_file(path, items)` | `csv.encode_of_into(items, out)` / `Writer.write_object(item)` / `Writer.write_objects(items)` |
+| Detect dialect | `csv.sniff(sample)` / `csv.sniff_file(path)` | Zero-copy slice sniffer (`delimiter`, `quote`, `line_ending`, `header`, `bom`) |
 
 Both API sets enforce the same bounds checks, checked buffer-growth arithmetic, and configurable
 DoS limits (`max_row_size`, `max_fields`, `max_rows`).
@@ -78,16 +80,28 @@ while true {
   of your class. All three return `null` after the last row.
 - `next_into(row)` and `next_map_into(map)` clear and reuse caller-owned containers across rows.
 - `next_row()` parses spans lazily without allocating strings; read only what you need with
-  `field(i)`, `field_bytes(i)`, `field_into(i, buf)`, `field_as[T](i)`, or by column name with
-  `field_by_name(name)`, `field_bytes_by_name(name)`, and `field_as_by_name[T](name)`.
+  `field(i)`, `field_bytes(i)`, `field_into(i, buf)`, `field_as[T](i)`, `row()` (a zero-copy `Row`
+  view), or by column name with `field_by_name(name)`, `field_bytes_by_name(name)`, and
+  `field_as_by_name[T](name)`.
+- `each_row(cb)` (and top-level `csv.each_row` / `csv.each_row_file`) streams rows to a
+  `local fn(Row)(bool)` callback without allocating row arrays or closures; return `false` to stop
+  early.
 - `field_as[T](i)` parses integers, floats, bools, and enums directly from the field bytes without
   allocating a `String`.
 - With `header: true` (or `reader.set_header(cols)` for headerless files): `reader.header()`
   returns the header row, `reader.has_column(name)` checks for a column, and `reader.column(name)`
-  returns its index.
-- `reader.line` is the 1-based line number the last row started on.
+  returns its index. Set `case_insensitive_headers: true` for ASCII case-insensitive column lookup.
+- `reader.line` is the 1-based line number the last row started on, and `reader.record` is the
+  1-based data record index (excluding the header, comments, and skipped empty lines).
 - `csv.Reader.new(source, options, chunk_size)` reads any `io.Reader`, `csv.Reader.from_string(text)`
   reads text without copying, and `csv.Reader.from_bytes(slice)` snapshots any `local &[u8]`.
+- Reuse a `Reader` (and `RowDecoder[T]`) across multiple inputs with `reset(source)`,
+  `reset_string(text)`, `reset_bytes(slice)`, and `dec.reset()`.
+
+File convenience helpers: `csv.parse_file(path)`, `csv.parse_maps_file(path)`,
+`csv.decode_file[T](path)`, `csv.decode_file_positional[T](path)`,
+`csv.decode_file_with_header[T](path, cols)`, `csv.write_file(path, rows)`,
+`csv.write_maps_file(path, rows, cols)`, and `csv.write_objects_file(path, items)`.
 
 `csv.parse_maps(text)` and `csv.parse_maps_bytes(slice)` read an entire input into maps by header.
 
@@ -140,25 +154,32 @@ writer.close() ! panic("%{E.message}")
 
 - `Writer.new(out, options, buffer_size)` writes to any `io.Writer` (flushing automatically at
   `buffer_size` bytes; a `ByteBuffer` is written directly). Call `flush()` after the last row.
+  Reuse a writer across outputs with `reset(out, options)`; inspect `rows_written` and
+  `bytes_written`.
 - `Writer.open(path, options, buffer_size)` opens a file for writing; `close()` flushes and closes
   it.
-- `write_field(text)` / `write_field_bytes(slice)` + `end_row()` and `write_row_bytes(slices)`
-  stream rows without allocating row arrays or strings.
-- `write_map(row, columns)`, `encode_maps(rows, columns)`, and `encode_maps_into(rows, columns, out)`
-  encode map rows symmetrically with `parse_maps`.
+- `write_field(text)` / `write_field_bytes(slice)` / `write_value(val)` + `end_row()` and
+  `write_row_bytes(slices)` stream rows without allocating row arrays or strings.
+- `write_map(row, columns)`, `write_maps(rows, columns)`, `encode_maps(rows, columns)`, and
+  `encode_maps_into(rows, columns, out)` encode map rows symmetrically with `parse_maps`.
 - `encode_into(rows, out)` and `encode_of_into(items, out)` write directly to any `io.Writer` and
   return the number of bytes written.
 
-When `quoting` is enabled, a field is quoted only when needed: when it holds the delimiter, the
-quote, an active `escape` byte, `\r` or `\n`, or starts or ends with a space or tab. A quote inside
-a quoted field is doubled (or prefixed with `escape` when set). A row of one empty field is written
-as `""`, a first field starting with `comment` is quoted, and the very first field is quoted if it
-starts with a UTF-8 BOM.
+Quote policies (`quote_style: csv.QuoteStyle`):
+- `minimal` (default): quotes a field only when needed (contains delimiter, quote, active `escape`,
+  `\r`/`\n`, leading/trailing space or tab, a first field starting with `comment`, a very first
+  field starting with a UTF-8 BOM, or a row with one empty field).
+- `always`: quotes every field (same as `quote_all: true`).
+- `non_numeric`: quotes non-numeric fields while leaving numbers unquoted when safe (typed writers
+  use each field's static type).
+- `never`: never quotes fields (escaping special bytes only if `escape` is set).
 
-## Options
+## Options & Dialect Sniffing
 
 ```rust
 let options = csv.Options { delimiter: ';', header: true, trim: true }
+let tsv = csv.Options.tsv(true)         // Presets: tsv(), tsv_raw(), excel(), semicolon(), unix()
+let detected = csv.sniff(sample)        // Or csv.sniff_file("data.csv")
 ```
 
 | Option | Default | |
@@ -168,6 +189,7 @@ let options = csv.Options { delimiter: ';', header: true, trim: true }
 | `quoting` | `true` | Enables quoting; set `false` for raw unquoted TSV/CSV with literal quotes. |
 | `escape` | `0` | Optional escape byte (e.g. `'\\'`); `0` uses doubled quotes only. |
 | `header` | `false` | Reading: the first row is the header. |
+| `case_insensitive_headers` | `false` | Reading: match header column names ASCII case-insensitively. |
 | `skip_rows` | `0` | Reading: raw physical lines to skip after any BOM and before the header/data. |
 | `trim` | `false` | Reading: removes spaces and tabs around unquoted fields, and allows them around quoted ones. |
 | `skip_empty_lines` | `true` | Reading: when false, an empty line is a row of one empty field. |
@@ -177,11 +199,16 @@ let options = csv.Options { delimiter: ';', header: true, trim: true }
 | `max_fields` | `100000` | Reading: max fields per row (`0` = unlimited). |
 | `max_rows` | `1000000` | Reading: max data rows (`0` = unlimited; header excluded). |
 | `line_ending` | `"\r\n"` | Writing: `"\r\n"`, `"\n"`, or `"\r"`. |
-| `quote_all` | `false` | Writing: quotes every field. |
+| `quote_all` | `false` | Writing: quotes every field (equivalent to `quote_style: .always`). |
+| `quote_style` | `.minimal` | Writing: `QuoteStyle.minimal`, `.always`, `.non_numeric`, or `.never`. |
 | `bom` | `false` | Writing: starts with a UTF-8 byte order mark, which Excel needs. |
 
+`csv.sniff(sample, delimiters)` and `csv.sniff_file(path, sample_size, delimiters)` auto-detect
+`delimiter`, `quote`, `line_ending`, `header`, and `bom` directly from byte slices without per-field
+allocations.
+
 Options that cannot work (such as a delimiter equal to the quote, `quote_all` with `quoting: false`,
-or an invalid `line_ending`) panic when the reader or writer is made.
+conflicting `quote_style`, or an invalid `line_ending`) panic when the reader or writer is made.
 
 ## What it reads
 
@@ -194,7 +221,7 @@ Outside strict mode it reads broken quoting the way Python's `csv` module does: 
 unquoted field is text, and text after a closing quote joins the field. A quoted field that is
 never closed is always an error.
 
-Not supported: multi-byte delimiters and automatic dialect sniffing.
+Not supported: multi-byte delimiters.
 
 ## Errors
 

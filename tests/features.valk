@@ -1,0 +1,422 @@
+use csv
+use valk.fs
+
+class ZipRecord {
+    zip: String
+    count: int
+    ratio: f64
+    active: bool
+    note: ?String
+    score: ?int
+}
+
+class Counter {
+    n: uint (0)
+    sum: int (0)
+}
+
+class CiProduct {
+    sku: String `csv: "SKU"`
+    name: String `csv: "Product Name"`
+    price: f64
+    stock: uint (0)
+}
+
+test "Dialect presets on Options" {
+    let tsv_opts = csv.Options.tsv(true)
+    assert(tsv_opts.delimiter == '\t' && tsv_opts.quoting && tsv_opts.line_ending == "\n" && tsv_opts.header)
+
+    let raw_opts = csv.Options.tsv_raw()
+    assert(raw_opts.delimiter == '\t' && !raw_opts.quoting && raw_opts.line_ending == "\n" && !raw_opts.header)
+
+    let excel_opts = csv.Options.excel(true)
+    assert(excel_opts.delimiter == ',' && excel_opts.bom && excel_opts.line_ending == "\r\n" && excel_opts.header)
+
+    let semi_opts = csv.Options.semicolon()
+    assert(semi_opts.delimiter == ';' && semi_opts.line_ending == "\r\n" && !semi_opts.header)
+
+    let unix_opts = csv.Options.unix(true)
+    assert(unix_opts.delimiter == ',' && unix_opts.line_ending == "\n" && unix_opts.header)
+
+    // Round-trip through presets
+    let rows: Array[Array[String]] = .{ .{ "name", "note" }, .{ "Ada", "a;b\tc,d" } }
+    each Array[csv.Options]{ csv.Options.tsv(), csv.Options.excel(), csv.Options.semicolon(), csv.Options.unix() } as preset {
+        let encoded = csv.encode(rows, preset)
+        let back = csv.parse(encoded, preset) ! { assert(false) return }
+        assert(back == rows)
+    }
+    let raw_tsv = csv.encode(.{ .{ "a", "\"raw\"" } }, csv.Options.tsv_raw())
+    assert(raw_tsv == "a\t\"raw\"\n")
+    let raw_back = csv.parse(raw_tsv, csv.Options.tsv_raw()) ! { assert(false) return }
+    assert(raw_back == .{ .{ "a", "\"raw\"" } })
+}
+
+test "QuoteStyle policies: minimal, always, non_numeric, never" {
+    let rows: Array[Array[String]] = .{
+        .{ "Ada", "36", "-1.5", "1e10", "", " 42 ", "+", ".", "1.2.3" }
+    }
+
+    // minimal (default)
+    let min = csv.encode(rows, csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.minimal })
+    assert(min == "Ada,36,-1.5,1e10,,\" 42 \",+,.,1.2.3\n")
+
+    // always
+    let all = csv.encode(rows, csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.always })
+    assert(all == "\"Ada\",\"36\",\"-1.5\",\"1e10\",\"\",\" 42 \",\"+\",\".\",\"1.2.3\"\n")
+
+    // non_numeric: clean numbers unquoted, strings/empty/malformed numbers quoted
+    let non_num = csv.encode(rows, csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.non_numeric })
+    assert(non_num == "\"Ada\",36,-1.5,1e10,\"\",\" 42 \",\"+\",\".\",\"1.2.3\"\n")
+    let parsed_nn = csv.parse(non_num) ! { assert(false) return }
+    assert(parsed_nn == rows)
+
+    // never: never adds quotes (even for single empty field or delimiter/quote)
+    let never_opts = csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.never }
+    assert(csv.encode(.{ .{ "a\"b", " space " }, .{ "" } }, never_opts) == "a\"b, space \n\n")
+
+    // never with escape: escapes special bytes without quoting
+    let never_esc = csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.never, escape: '\\' }
+    let esc_text = csv.encode(.{ .{ "a,b", "c\\d", "plain" } }, never_esc)
+    assert(esc_text == "a\\,b,c\\\\d,plain\n")
+    let esc_back = csv.parse(esc_text, csv.Options { quoting: false, escape: '\\' }) ! { assert(false) return }
+    assert(esc_back == .{ .{ "a,b", "c\\d", "plain" } })
+
+    // non_numeric on typed objects: String "02138" IS quoted, integers & floats are unquoted, null is empty
+    let items = Array[ZipRecord]{
+        ZipRecord { zip: "02138", count: 42, ratio: -0.25, active: true, note: null, score: null }
+        ZipRecord { zip: "10001", count: 0, ratio: 3.5, active: false, note: "ok", score: -7 }
+    }
+    let typed_nn = csv.encode_of(items, csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.non_numeric })
+    assert(typed_nn == "\"zip\",\"count\",\"ratio\",\"active\",\"note\",\"score\"\n\"02138\",42,-0.25,\"true\",,\n\"10001\",0,3.5,\"false\",\"ok\",-7\n")
+    let typed_back = csv.decode_to[ZipRecord](typed_nn) ! { assert(false) return }
+    assert(typed_back.length == 2 && typed_back[0].zip == "02138" && !isset(typed_back[0].note) && !isset(typed_back[0].score))
+    assert(typed_back[1].zip == "10001" && (typed_back[1].score ?? 0) == -7)
+
+    // non_numeric with '-' delimiter still safely quotes negative numbers
+    let dashed_nn = csv.encode_of(items, csv.Options { delimiter: '-', line_ending: "\n", quote_style: csv.QuoteStyle.non_numeric })
+    let dashed_back = csv.decode_to[ZipRecord](dashed_nn, csv.Options { delimiter: '-' }) ! { assert(false) return }
+    assert(dashed_back.length == 2 && dashed_back[0].ratio == -0.25 && (dashed_back[1].score ?? 0) == -7)
+}
+
+test "Writer.write_value, write_maps, bytes_written, and rows_written" {
+    let bb = ByteBuffer.new()
+    let w = csv.Writer.new(bb, csv.Options { line_ending: "\n", quote_style: csv.QuoteStyle.non_numeric })
+    let none_str: ?String = null
+    w.write_value("02138") ! { assert(false) return }
+    w.write_value(42) ! { assert(false) return }
+    w.write_value(1.5) ! { assert(false) return }
+    w.write_value(true) ! { assert(false) return }
+    w.write_value(Priority.high) ! { assert(false) return }
+    w.write_value(none_str) ! { assert(false) return }
+    w.end_row() ! { assert(false) return }
+
+    // Single null value row emits "" so it doesn't become an empty line
+    w.write_value(none_str) ! { assert(false) return }
+    w.end_row() ! { assert(false) return }
+
+    assert(bb.to_string() == "\"02138\",42,1.5,\"true\",\"high\",\n\"\"\n")
+    assert(w.rows_written == 2)
+    assert(w.bytes_written == bb.length)
+
+    // Buffered writer tracks rows_written and bytes_written before and after flush
+    let tw = TrickleWriter { step: 7 }
+    let bw = csv.Writer.new(tw, csv.Options { line_ending: "\n" })
+    let m1 = Map[String]{}
+    m1.set("a", "1")
+    m1.set("b", "x")
+    let m2 = Map[String]{}
+    m2.set("a", "2")
+    bw.write_row(.{ "a", "b" }) ! { assert(false) return }
+    bw.write_maps(.{ m1, m2 }, .{ "a", "b" }) ! { assert(false) return }
+    assert(bw.rows_written == 3)
+    assert(bw.bytes_written == 11)
+    bw.flush() ! { assert(false) return }
+    assert(bw.bytes_written == 11 && tw.out.to_string() == "a,b\n1,x\n2,\n")
+}
+
+test "Case-insensitive header lookup" {
+    let text = "sku,PRODUCT NAME,Price,STOCK\nA-1,Kettle,24.95,12\nB-2,Mug,8.5,\n"
+    let ci = csv.Options { header: true, case_insensitive_headers: true }
+
+    // Reader preserves original header casing while matching lookups case-insensitively
+    let reader = csv.Reader.from_string(text, ci)
+    let hdr = reader.header() ! { assert(false) return }
+    assert(hdr == .{ "sku", "PRODUCT NAME", "Price", "STOCK" })
+    assert(reader.has_column("SKU") ! false)
+    assert(reader.has_column("product name") ! false)
+    assert((reader.column("PRICE") ! 99) == 2)
+    assert(!(reader.has_column("missing") ! true))
+
+    assert(reader.next_row() ! false)
+    assert(((reader.field_by_name("Sku") ! null) ?? "") == "A-1")
+    let name_bytes = (reader.field_bytes_by_name("product name") ! null) ?? { assert(false) return }
+    assert(name_bytes.equals("Kettle"))
+    assert((reader.field_as_by_name[f64]("price") ! 0.0) == 24.95)
+    assert((reader.field_as_by_name[uint]("stock") ! 0) == 12)
+
+    // next_map keeps original header names
+    let map_reader = csv.Reader.from_string(text, ci)
+    let m = map_reader.next_map() ! { assert(false) return }
+    assert(isset(m) && (m.get("PRODUCT NAME") ! "") == "Kettle")
+
+    // decode_to[T] and RowDecoder[T] match renamed tags and property names case-insensitively
+    let items = csv.decode_to[CiProduct](text, ci) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(items.length == 2)
+    assert(items[0].sku == "A-1" && items[0].name == "Kettle" && items[0].price == 24.95 && items[0].stock == 12)
+    assert(items[1].sku == "B-2" && items[1].name == "Mug" && items[1].stock == 0)
+
+    // set_header also respects case_insensitive_headers
+    let manual = csv.Reader.from_string("A-1,Kettle,24.95,12\n", csv.Options { case_insensitive_headers: true })
+    manual.set_header(.{ "sku", "product name", "PRICE", "Stock" })
+    let p = manual.next_to[CiProduct]() ! { assert(false) return }
+    assert(isset(p) && p.sku == "A-1" && p.name == "Kettle" && p.price == 24.95)
+
+    // Case-sensitive by default still rejects mismatched case
+    let rejected = false
+    csv.decode_to[CiProduct](text) ! {
+        assert(E is .header)
+        rejected = true
+    }
+    assert(rejected)
+}
+
+test "Reusable Reader, RowDecoder, and Writer with reset()" {
+    // Reuse Reader across from_string -> reset_string -> reset_bytes -> reset(io.Reader)
+    let reader = csv.Reader.from_string("x,y,label\n1,2,first\n", csv.Options { header: true })
+    let orig_hdr = reader.header() ! { assert(false) return }
+    let dec = reader.decoder[Point]() ! { assert(false) return }
+    let p1 = dec.next() ! { assert(false) return }
+    assert(isset(p1) && p1.x == 1 && p1.y == 2 && p1.label == "first" && reader.record == 1)
+    assert(!isset(dec.next() ! { assert(false) return }))
+
+    // Reset with swapped header columns; previous header array must not be wiped
+    reader.reset_string("label,y,x\nsecond,20,10\nthird,40,30\n")
+    assert(orig_hdr == .{ "x", "y", "label" })
+    dec.reset() ! { assert(false) return }
+    let p2 = dec.next() ! { assert(false) return }
+    let p3 = dec.next() ! { assert(false) return }
+    assert(isset(p2) && p2.x == 10 && p2.y == 20 && p2.label == "second" && reader.record == 2)
+    assert(isset(p3) && p3.x == 30 && p3.y == 40 && p3.label == "third")
+
+    // Reset with byte slice and new options (semicolon delimiter)
+    let buf = ByteBuffer.new()
+    buf.write("y;label;x\n9;bytes;8\n")
+    reader.reset_bytes(buf.view(), csv.Options { header: true, delimiter: ';' })
+    buf.clear()
+    buf.write("MUTATED")
+    dec.reset() ! { assert(false) return }
+    let p4 = dec.next() ! { assert(false) return }
+    assert(isset(p4) && p4.x == 8 && p4.y == 9 && p4.label == "bytes" && reader.record == 1)
+
+    // Reset with io.Reader after a mid-row syntax error recovers completely
+    let strict_r = csv.Reader.from_string("a,b\"c\n", csv.Options { strict: true })
+    let err_seen = false
+    strict_r.next() ! { err_seen = (E is .syntax) }
+    assert(err_seen)
+    strict_r.reset(TrickleReader { text: "ok,1\nyes,2\n", step: 2 })
+    let r1 = strict_r.next() ! { assert(false) return }
+    let r2 = strict_r.next() ! { assert(false) return }
+    assert(isset(r1) && r1 == .{ "ok", "1" } && strict_r.line == 2 && strict_r.record == 2)
+    assert(isset(r2) && r2 == .{ "yes", "2" })
+
+    // Positional decoder reset is a no-op and works across resets
+    let pr = csv.Reader.from_string("1,2,a\n")
+    let pdec = pr.decoder_positional[Point]()
+    let pp1 = pdec.next() ! { assert(false) return }
+    assert(isset(pp1) && pp1.label == "a")
+    pr.reset_string("3,4,b\n")
+    pdec.reset() ! { assert(false) return }
+    let pp2 = pdec.next() ! { assert(false) return }
+    assert(isset(pp2) && pp2.x == 3 && pp2.label == "b")
+
+    // Writer.reset() across direct ByteBuffer -> buffered TrickleWriter -> ByteBuffer with BOM & new options
+    let b1 = ByteBuffer.new()
+    let writer = csv.Writer.new(b1, csv.Options { line_ending: "\n", bom: true })
+    writer.write_row(.{ "a", "b" }) ! { assert(false) return }
+    assert(b1.to_string() == bom() + "a,b\n" && writer.rows_written == 1 && writer.bytes_written == 7)
+
+    let tw = TrickleWriter { step: 4 }
+    writer.reset(tw)
+    assert(writer.rows_written == 0 && writer.bytes_written == 0)
+    writer.write_row(.{ "c", "d" }) ! { assert(false) return }
+    writer.flush() ! { assert(false) return }
+    assert(tw.out.to_string() == bom() + "c,d\n" && writer.rows_written == 1 && writer.bytes_written == 7)
+
+    let b2 = ByteBuffer.new()
+    writer.reset(b2, csv.Options { delimiter: ';', line_ending: "\n" })
+    writer.write_row(.{ "e", "f" }) ! { assert(false) return }
+    assert(b2.to_string() == "e;f\n" && writer.rows_written == 1 && writer.bytes_written == 4)
+    // Original buffers were not disturbed
+    assert(b1.to_string() == bom() + "a,b\n")
+}
+
+test "Record index tracking and zero-copy Row view + each_row callbacks" {
+    let text = "# preamble\n\nname,val\n\nAda,10\n\"multi\nline\",20\n# mid comment\nCara,30\n"
+    let opts = csv.Options { header: true, comment: '#' }
+
+    let reader = csv.Reader.from_string(text, opts)
+    assert(reader.record == 0)
+    let hdr = reader.header() ! { assert(false) return }
+    assert(hdr == .{ "name", "val" } && reader.record == 0)
+
+    let lines = Array[uint]{}
+    let records = Array[uint]{}
+    let names = Array[String]{}
+    let acc = Counter {}
+    let scratch = ByteBuffer.new()
+
+    reader.each_row(fn(row: csv.Row) bool {
+        lines.append(row.line)
+        records.append(row.record)
+        assert(row.length == 2)
+        names.append((row.field_by_name("name") ! null) ?? "")
+        let v = row.field_as[int](1) ! 0
+        acc.sum += v
+        assert(row.field_into(0, scratch))
+        if row.record == 1 {
+            let arr = row.to_array()
+            assert(arr == .{ "Ada", "10" })
+            let fl, fc = row.field_position(1)
+            assert(fl == 5 && fc == 5)
+            let b = row.field_bytes(1) ?? "".view()
+            assert(b.equals("10"))
+            let bn = (row.field_bytes_by_name("val") ! null) ?? "".view()
+            assert(bn.equals("10"))
+            assert((row.field_as_by_name[int]("val") ! 0) == 10)
+        }
+        return true
+    }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(lines == .{ 5, 6, 9 })
+    assert(records == .{ 1, 2, 3 })
+    assert(names == .{ "Ada", "multi\nline", "Cara" })
+    assert(acc.sum == 60)
+
+    // reader.row() view works with manual next_row() loop
+    reader.reset_string("a,b\n1,2\n")
+    assert(reader.next_row() ! false)
+    let view = reader.row()
+    assert(view.record == 1 && view.line == 2 && (view.field(0) ?? "") == "1")
+
+    // Top-level csv.each_row with early termination
+    let early = Counter {}
+    csv.each_row("a\nb\nc\nd\n", fn(row: csv.Row) bool {
+        early.n++
+        return early.n < 2
+    }) ! { assert(false) return }
+    assert(early.n == 2)
+
+    // Record index points at failing record on mid-row error
+    let bad = csv.Reader.from_string("k,v\n1,ok\n2,\"unclosed", csv.Options { header: true })
+    assert(bad.next_row() ! false)
+    assert(bad.record == 1)
+    let saw_err = false
+    bad.next_row() ! {
+        saw_err = (E is .syntax)
+    }
+    assert(saw_err && bad.record == 2)
+}
+
+test "File convenience helpers: parse_file, decode_file, write_file, each_row_file" {
+    let rows_path = temp_path("helpers_rows.csv")
+    let rows: Array[Array[String]] = .{ .{ "k", "v" }, .{ "a", "1,2" }, .{ "b", "three" } }
+    csv.write_file(rows_path, rows, csv.Options.unix()) ! { assert(false) return }
+
+    let parsed = csv.parse_file(rows_path) ! { assert(false) return }
+    assert(parsed == rows)
+
+    let maps = csv.parse_maps_file(rows_path) ! { assert(false) return }
+    assert(maps.length == 2 && (maps[0].get("v") ! "") == "1,2")
+
+    // each_row_file with early stop
+    let seen = Counter {}
+    csv.each_row_file(rows_path, fn(row: csv.Row) bool {
+        seen.n++
+        return false
+    }, csv.Options { header: true }) ! { assert(false) return }
+    assert(seen.n == 1)
+    fs.delete_file(rows_path) _
+
+    // write_objects_file + decode_file / decode_file_positional / decode_file_with_header
+    let obj_path = temp_path("helpers_objs.csv")
+    let pts = Array[Point]{ Point { x: 1, y: -2, label: "one" }, Point { x: 3, y: 4, label: "two,three" } }
+    csv.write_objects_file(obj_path, pts, csv.Options.semicolon()) ! { assert(false) return }
+    let decoded = csv.decode_file[Point](obj_path, csv.Options.semicolon()) ! { assert(false) return }
+    assert(decoded.length == 2 && decoded[0].y == -2 && decoded[1].label == "two,three")
+    fs.delete_file(obj_path) _
+
+    let headerless_path = temp_path("helpers_headerless.csv")
+    csv.write_file(headerless_path, .{ .{ "10", "20", "alpha" }, .{ "30", "40", "beta" } }) ! { assert(false) return }
+    let pos = csv.decode_file_positional[Point](headerless_path) ! { assert(false) return }
+    assert(pos.length == 2 && pos[0].x == 10 && pos[1].label == "beta")
+    let with_h = csv.decode_file_with_header[Point](headerless_path, .{ "y", "x", "label" }) ! { assert(false) return }
+    assert(with_h.length == 2 && with_h[0].x == 20 && with_h[0].y == 10)
+    fs.delete_file(headerless_path) _
+
+    // write_maps_file
+    let map_path = temp_path("helpers_maps.csv")
+    let m = Map[String]{}
+    m.set("city", "Tokyo")
+    m.set("pop", "14M")
+    csv.write_maps_file(map_path, .{ m }, .{ "city", "pop", "note" }, csv.Options.unix()) ! { assert(false) return }
+    let m_back = csv.parse_maps_file(map_path) ! { assert(false) return }
+    assert(m_back.length == 1 && (m_back[0].get("city") ! "") == "Tokyo" && (m_back[0].get("note") ! "x") == "")
+    fs.delete_file(map_path) _
+
+    // Missing file returns .io error
+    let missing_err = false
+    csv.parse_file(__DIR__ + "/no-such-file-here.csv") ! {
+        missing_err = (E is .io)
+    }
+    assert(missing_err)
+}
+
+test "SWAR block-boundary scanning across lengths 0..36 and all match offsets" {
+    // Exercises scan_bytes_1..5 on every length around 8-byte word boundaries (0..36)
+    // and every byte position, including high-bit UTF-8 bytes that test SWAR borrow safety.
+    let fill_bytes = Array[u8]{ 'a', 0x80, 0xac, 0xff }
+    each fill_bytes as fill {
+        let len: uint = 0
+        while len <= 36 {
+            // Plain field of `len` fill bytes (no special byte -> full SWAR scan to end)
+            let b = ByteBuffer.new(len + 8)
+            each 0 .. len as _ : b.write_byte(fill)
+            let field_plain = b.into_string()
+
+            // Round-trip via encode + parse (exercises writer scan_bytes_4/5 + reader scan_bytes_3/4)
+            let encoded = csv.encode(.{ .{ field_plain, "ok" } }, csv.Options { line_ending: "\n" })
+            let back = csv.parse(encoded, csv.Options { strict: true }) ! { assert(false) return }
+            assert(back.length == 1 && back[0].length == 2 && back[0][0] == field_plain && back[0][1] == "ok")
+
+            // Special byte at every offset 0..len-1 (quote, delimiter, escape, newline)
+            let pos: uint = 0
+            while pos < len {
+                let qbuf = ByteBuffer.new(len + 4)
+                let i: uint = 0
+                while i < len {
+                    qbuf.write_byte(i == pos ? '"' : fill)
+                    i++
+                }
+                let with_quote = qbuf.into_string()
+                let enc_q = csv.encode(.{ .{ with_quote } }, csv.Options { line_ending: "\n" })
+                let dec_q = csv.parse(enc_q, csv.Options { strict: true }) ! { assert(false) return }
+                assert(dec_q.length == 1 && dec_q[0][0] == with_quote)
+
+                // Also test with escape: '\\' (exercises scan_bytes_2 and scan_bytes_5)
+                let esc_opts = csv.Options { escape: '\\', line_ending: "\n" }
+                let enc_e = csv.encode(.{ .{ with_quote } }, esc_opts)
+                let dec_e = csv.parse(enc_e, esc_opts) ! { assert(false) return }
+                assert(dec_e.length == 1 && dec_e[0][0] == with_quote)
+                pos++
+            }
+            len++
+        }
+    }
+}

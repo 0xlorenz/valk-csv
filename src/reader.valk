@@ -2,6 +2,77 @@ use valk.io
 use valk.fs
 use valk.mem
 
+/// A zero-copy view of the `Reader`'s current row.
+///
+/// Obtained from `reader.row()` or passed to the callback of `each_row`. Valid until the reader
+/// advances to the next row or is reset; `String` values returned by `field` / `field_by_name` /
+/// `to_array` remain valid afterwards.
++ struct Row {
+    reader: Reader
+
+    /// Number of fields in this row.
+    + get length: uint {
+        return this.reader.field_count
+    }
+
+    /// 1-based line number where this row started.
+    + get line: uint {
+        return this.reader.line
+    }
+
+    /// 1-based data record index of this row (excludes the header row, comments, and skipped empty lines).
+    + get record: uint {
+        return this.reader.record
+    }
+
+    /// Returns field `index` of this row, or `null` when out of range.
+    + fn field(index: uint) ?String {
+        return this.reader.field(index)
+    }
+
+    /// Returns field `index` of this row as a byte slice without allocating a `String`.
+    + fn field_bytes(index: uint) ?&[u8] {
+        return this.reader.field_bytes(index)
+    }
+
+    /// Writes field `index` of this row into `out`, which is cleared first, and returns whether it existed.
+    + fn field_into(index: uint, out: ByteBuffer) bool {
+        return this.reader.field_into(index, out)
+    }
+
+    /// Parses field `index` of this row directly into `T`.
+    + fn field_as[T](index: uint) T !Error {
+        return this.reader.field_as[T](index) !>
+    }
+
+    /// Returns the field for column `name` of this row, or `null` when the row is shorter than that column.
+    + fn field_by_name(name: String) ?String !Error {
+        return this.reader.field_by_name(name) !>
+    }
+
+    /// Returns the bytes of the field for column `name` of this row, or `null` when the row is shorter.
+    + fn field_bytes_by_name(name: String) ?&[u8] !Error {
+        return this.reader.field_bytes_by_name(name) !>
+    }
+
+    /// Parses the field for column `name` of this row directly into `T`.
+    + fn field_as_by_name[T](name: String) T !Error {
+        return this.reader.field_as_by_name[T](name) !>
+    }
+
+    /// Returns the 1-based line and column where field `index` starts.
+    + fn field_position(index: uint) (uint, uint) {
+        return this.reader.field_position(index)
+    }
+
+    /// Copies all fields of this row into a new `Array[String]`.
+    + fn to_array() Array[String] {
+        let out = Array[String].new(this.reader.field_count)
+        this.reader.copy_fields(out)
+        return out
+    }
+}
+
 /// Reads CSV one row at a time, from text in memory, a byte slice, a file, or any `io.Reader`.
 ///
 /// Fields are views of the input: a row costs one array, and only a quoted field with a doubled
@@ -61,6 +132,9 @@ use valk.mem
     columns: Map[uint] (.{})
     /// The line the last row that was read starts on, counting from one.
     ~ line: uint (0)
+    /// The 1-based index of the current/last data record (excludes the header row, comments, and
+    /// skipped empty lines; 0 before any data record is read).
+    ~ record: uint (0)
 
     /// Creates a reader over any `io.Reader`, such as a `fs.FileStream` or a socket.
     ///
@@ -113,6 +187,35 @@ use valk.mem
         return reader
     }
 
+    /// Resets this reader to read from a new `io.Reader`, reusing internal buffers and span storage.
+    ///
+    /// Closes any file previously opened with `open`. When `options` is `null`, the existing
+    /// options are preserved.
+    + fn reset(source: io.Reader, options: ?Options (null)) {
+        this.reset_common(options)
+        this.source = source
+    }
+
+    /// Resets this reader to read from `text` in memory without copying, reusing internal buffers
+    /// and span storage.
+    ///
+    /// Closes any file previously opened with `open`. When `options` is `null`, the existing
+    /// options are preserved.
+    + fn reset_string(text: String, options: ?Options (null)) {
+        this.reset_common(options)
+        this.data = text
+        this.end = text.length
+    }
+
+    /// Resets this reader to read from a byte slice snapshot, reusing internal buffers and span
+    /// storage.
+    ///
+    /// Closes any file previously opened with `open`. When `options` is `null`, the existing
+    /// options are preserved.
+    + fn reset_bytes(data: local &[u8], options: ?Options (null)) {
+        this.reset_string(data.to_string(), options)
+    }
+
     /// Supplies column names manually for a headerless CSV input.
     ///
     /// After calling `set_header`, column-based APIs (`next_map`, `next_map_into`, `next_to`,
@@ -121,8 +224,10 @@ use valk.mem
     + fn set_header(names: Array[String]) {
         this.header_row = names.copy()
         this.columns.clear()
+        let ci = this.options.case_insensitive_headers
         each this.header_row as name, index {
-            if !this.columns.has(name) : this.columns.set(name, index)
+            let key = ci ? ascii_lower_if_needed(name) : name
+            if !this.columns.has(key) : this.columns.set(key, index)
         }
         this.header_line = 0
         this.use_header = true
@@ -171,6 +276,19 @@ use valk.mem
         this.check_width() !>
         this.data_rows_read++
         return true
+    }
+
+    /// Returns a zero-copy `Row` view of the last row read by `next_row`.
+    + fn row() Row {
+        return Row { reader: this }
+    }
+
+    /// Iterates every remaining row, invoking `on_row` with a zero-copy `Row` view without
+    /// allocating row arrays or heap closures. Return `false` from `on_row` to stop early.
+    + fn each_row(on_row: local fn(Row)(bool)) !Error {
+        while this.next_row() !> {
+            if !on_row(Row { reader: this }) : break
+        }
     }
 
     /// Returns the number of fields of the last row.
@@ -340,7 +458,7 @@ use valk.mem
     /// Returns whether the header contains a column named `name`.
     + fn has_column(name: String) bool !Error {
         if !this.started : this.start() !>
-        return this.columns.has(name)
+        return isset(this.lookup_column(name))
     }
 
     /// Returns the index of the column with this name in the header, for `row[index]` or
@@ -349,7 +467,9 @@ use valk.mem
     /// Throws `header` when there is no such column, or no header.
     + fn column(name: String) uint !Error {
         this.need_header() !>
-        return this.columns.get(name) ! throw .header("The header has no column '" + name + "'", this.header_line, 1)
+        let idx = this.lookup_column(name)
+        if !isset(idx) : throw .header("The header has no column '" + name + "'", this.header_line, 1)
+        return idx
     }
 
     /// Closes the file that `open` opened. Rows that were not read yet are not returned.
@@ -381,6 +501,46 @@ use valk.mem
         }
     }
 
+    fn reset_common(options: ?Options) {
+        this.close_owned_file()
+        if isset(options) {
+            check_options(options)
+            this.options = options
+        }
+        this.source = null
+        this.file = null
+        this.data = ""
+        this.at = 0
+        this.end = 0
+        this.exhausted = false
+        this.use_header = this.options.header
+        this.has_manual_header = false
+        this.started = false
+        this.field_start = 0
+        this.in_field = false
+        this.in_row = false
+        this.field_buffer.clear()
+        this.pos_line = 1
+        this.after_cr = false
+        this.row_start = 0
+        this.spans.clear()
+        if this.built.length > 0 : this.built.clear()
+        this.rows_read = 0
+        this.data_rows_read = 0
+        this.record = 0
+        this.width = 0
+        this.last_width = 8
+        this.header_row = Array[String]{}
+        this.header_line = 0
+        this.columns.clear()
+        this.line = 0
+    }
+
+    fn lookup_column(name: String) ?uint $inline {
+        let key = this.options.case_insensitive_headers ? ascii_lower_if_needed(name) : name
+        return this.columns.get(key) ! null
+    }
+
     fn reset_row_state() $inline {
         this.in_row = false
         this.in_field = false
@@ -406,8 +566,10 @@ use valk.mem
         this.header_row = row
         this.header_line = this.line
         this.columns.clear()
+        let ci = this.options.case_insensitive_headers
         each row as name, index {
-            if !this.columns.has(name) : this.columns.set(name, index)
+            let key = ci ? ascii_lower_if_needed(name) : name
+            if !this.columns.has(key) : this.columns.set(key, index)
         }
     }
 
@@ -508,6 +670,7 @@ use valk.mem
         if !is_header && options.max_rows > 0 && this.data_rows_read >= options.max_rows {
             throw .limit("Input exceeds maximum of " + options.max_rows + " rows", this.pos_line, 1)
         }
+        if !is_header : this.record = this.data_rows_read + 1
         this.line = this.pos_line
         this.row_start = this.at
         this.in_row = true
