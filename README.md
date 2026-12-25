@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-csv
 
 ## Quick start
 
-```rust
+```v
 use csv
 use valk.fs
 
@@ -39,7 +39,7 @@ fs.write("products.csv", csv.encode_of(products)) ! panic("Cannot write file")
 
 Stream files of any size with constant memory using a `Reader` and `RowDecoder[T]` (resolving columns once):
 
-```rust
+```v
 let reader = csv.Reader.open("orders.csv", csv.Options { header: true }) ! panic(E.message)
 let dec = reader.decoder[Order]() ! panic(E.message)
 while true {
