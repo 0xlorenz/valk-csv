@@ -2,7 +2,7 @@
 
 Fast, streaming RFC 4180 CSV for Valk — parse files of any size directly into typed classes, auto-detect dialects, and scan fields with zero per-row allocations.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
